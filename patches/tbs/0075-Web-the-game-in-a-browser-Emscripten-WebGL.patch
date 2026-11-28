@@ -1,0 +1,2748 @@
+From 8e86079cf54d76dc5dea9f9ac233aef351807900 Mon Sep 17 00:00:00 2001
+From: Nathan Singh <nathan.singh@hotmail.com>
+Date: Sat, 28 Nov 2026 19:09:18 +1100
+Subject: [PATCH] Web: the game in a browser (Emscripten, WebGL)
+
+port/web.mk (make -f port/Makefile WEB=1): the native port compiled to
+WebAssembly, SDL3's Emscripten port drawing into a WebGL canvas, saves in
+IndexedDB, the frame loop suspended by Asyncify at each display refresh.
+HEADLESS=1 builds it with the headless platform for Node, whose smoke
+script shots match the desktop headless build's byte for byte.
+
+What WebAssembly lacks is done in LLVM IR: absolute symbols become
+addresses and far-call aliases their targets, overlays' names are made
+their own, the GBA build's data objects become IR, direct calls of a stale
+type take the definition's, and indirect calls go through Native_FnPtr,
+which maps code copied to RAM (a marker where the desktop build writes a
+jump). Routines are table numbers from 0x10000, above message numbers
+(FIND_IS_FUNCTION for search results). The eleven GCC nested functions are
+file-level functions, so clang compiles them.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ games/tbs/include/field/field_sequence.h      |   8 +
+ games/tbs/src/battle/battle_action.c          | 195 +++---
+ games/tbs/src/battle/battle_enemy_ai.c        |  47 +-
+ games/tbs/src/battle/battle_playback.c        |  15 +-
+ games/tbs/src/battle/battle_turn.c            | 154 ++---
+ .../battle_effect_starfield_fall.c            |  74 ++-
+ games/tbs/src/field/field_sequence_triggers.c |   4 +-
+ .../src/window/screens_battle_djinn_preview.c |  59 +-
+ .../window/screens_battle_party_commands.c    |  42 +-
+ games/tbs/src/window/window_windows.c         |  31 +-
+ port/Makefile                                 |  15 +-
+ port/README.md                                |  63 ++
+ port/include/native/web_fixups.h              |   8 +
+ port/src/native_flash.c                       |  16 +
+ port/src/native_platform.c                    | 146 ++++-
+ port/src/platform_sdl.c                       |  54 ++
+ port/tools/overlay_table.py                   |  32 +-
+ port/tools/web_elf2ll.py                      | 238 ++++++++
+ port/tools/web_fixll.py                       | 571 ++++++++++++++++++
+ port/tools/web_gas2ll.py                      |  93 +++
+ port/tools/web_overlay.sh                     |  22 +
+ port/tools/web_symbols.py                     |  64 ++
+ port/web.mk                                   | 167 +++++
+ port/web/shell.html                           |  91 +++
+ 24 files changed, 1904 insertions(+), 305 deletions(-)
+ create mode 100644 port/include/native/web_fixups.h
+ create mode 100644 port/tools/web_elf2ll.py
+ create mode 100644 port/tools/web_fixll.py
+ create mode 100644 port/tools/web_gas2ll.py
+ create mode 100644 port/tools/web_overlay.sh
+ create mode 100644 port/tools/web_symbols.py
+ create mode 100644 port/web.mk
+ create mode 100644 port/web/shell.html
+
+diff --git a/games/tbs/include/field/field_sequence.h b/games/tbs/include/field/field_sequence.h
+index e85e395e3d..847cf50190 100644
+--- a/games/tbs/include/field/field_sequence.h
++++ b/games/tbs/include/field/field_sequence.h
+@@ -153,6 +153,14 @@ void FieldPsynergy_Carry(void);
+ /// Bits 27..24 of a search result, set only in a routine's address: the result
+ /// is then a function to call.
+ #define FIND_FUNCTION_BITS 0x0f000000
++/// Whether a search result is a routine. The web build's routines are
++/// function table numbers, 0x10000 and up (port/web.mk), not addresses, so
++/// there it is also any number from there to FIND_ITEM's range.
++#ifdef NATIVE_WEB
++#define FIND_IS_FUNCTION(result)                                                 (((result) & FIND_FUNCTION_BITS) != 0 ||                                        ((u32)(result) >= 0x10000 && (u32)(result) < 0x100000))
++#else
++#define FIND_IS_FUNCTION(result) (((result) & FIND_FUNCTION_BITS) != 0)
++#endif
+ /// Bits 19..16 of a chest's search result, which Field_ExamineCell compares
+ /// only with FIND_CHEST_LOCKED. No chest of the game sets them, so none is
+ /// locked.
+diff --git a/games/tbs/src/battle/battle_action.c b/games/tbs/src/battle/battle_action.c
+index f3e6c60f2e..e32f55fd0c 100644
+--- a/games/tbs/src/battle/battle_action.c
++++ b/games/tbs/src/battle/battle_action.c
+@@ -82,6 +82,103 @@ s32 BattleDjinn_CountStandby(u32 unitId, u8 *counts) {
+   return standbyCount;
+ }
+ 
++/// Fills the action's targets: the aimed unit, or the places within its
++/// range; with none, the unit defends.
++static s32 BattleActionRun_SetTargets(struct BattleAction *request, struct BattleActionRun *plan, struct Unit *actor, s32 selectedTargetId, struct BattleState *battle, s32 abilityId) {
++  struct AbilityDefinition *ability = Ability_Get(abilityId);
++  s32 mode = ability->targetMode;
++  s32 includeDowned = 0;
++  s32 targetCount;
++  s32 partyCount;
++  s32 enemyCount;
++  s32 aimedPlace;
++  s32 range;
++  s32 place;
++  s32 targetId;
++
++  switch (ability->effect) {
++  case ABILITY_EFFECT_REVIVE:
++  case ABILITY_EFFECT_REVIVE_HALF:
++  case ABILITY_EFFECT_DEW:
++    includeDowned = 1;
++    break;
++  }
++  // No target mode, and the user alone: the aimed unit, as one target.
++  switch (mode) {
++  case ABILITY_TARGET_ONE:
++    plan->targetOffset[0] = mode;
++    plan->targetCount = 1;
++    plan->targetIds[0] = selectedTargetId;
++    plan->targetMultiplier[0] = 1;
++    break;
++  case ABILITY_TARGET_SELF:
++    plan->targetOffset[0] = 0;
++    plan->targetCount = 1;
++    plan->targetIds[0] = selectedTargetId;
++    plan->targetMultiplier[0] = 1;
++    break;
++  default:
++    // The places within range of the aimed one, on its side.
++    targetCount = 0;
++    for (place = 0; battle->partyUnits[place] != BATTLE_UNIT_LIST_END;
++         place++)
++      ;
++    partyCount = place;
++    for (place = 0; battle->enemyIds[place] != BATTLE_UNIT_LIST_END; place++)
++      ;
++    enemyCount = place;
++    aimedPlace = request->target & PLACE_INDEX_MASK;
++    range = request->range;
++    {
++      s32 first = aimedPlace - range + 1;
++      s32 last = aimedPlace + range - 1;
++
++      for (place = first; place <= last; place++) {
++        if (place < 0)
++          continue;
++        // The enemies' side.
++        if (request->target & PLACE_ENEMY_SIDE) {
++          if (place >= enemyCount)
++            continue;
++          targetId = battle->enemyIds[place];
++          if (targetId == BATTLE_UNIT_REMOVED)
++            continue;
++          if (!includeDowned && Unit_GetFar(targetId)->hp == 0)
++            continue;
++          plan->targetMultiplier[targetCount] = 1;
++          plan->targetOffset[targetCount] = place - aimedPlace;
++          plan->targetIds[targetCount] = targetId;
++          targetCount++;
++        } else {
++          if (place >= partyCount)
++            continue;
++          targetId = battle->partyUnits[place];
++          if (targetId == BATTLE_UNIT_REMOVED)
++            continue;
++          if (!includeDowned && Unit_GetFar(targetId)->hp == 0)
++            continue;
++          plan->targetMultiplier[targetCount] = 1;
++          plan->targetOffset[targetCount] = place - aimedPlace;
++          plan->targetIds[targetCount] = targetId;
++          targetCount++;
++        }
++      }
++    }
++    plan->targetCount = targetCount;
++    if (targetCount <= 0) {
++      MessageArgument_PushFar(request->unitId, MESSAGE_ARGUMENT_ACTOR);
++      BattleMessage_ShowAndWaitFar(MsgActorDefends);
++      if (actor->defendLevel == 0)
++        actor->defendLevel = DEFEND_NORMAL;
++      return ACTION_REPORTED;
++    }
++  }
++#ifdef UBFIX
++  // Callers test only -1.
++  return plan->targetCount;
++#endif
++}
++
+ /// Announces the action and builds it for its targets, paying its PP or Djinn.
+ /// Returns 0 to stage it, ACTION_REPORTED when it failed with its message
+ /// shown, or ACTION_NOTHING_TO_SHOW.
+@@ -92,102 +189,7 @@ s32 BattleActionRun_Build(struct BattleAction *request,
+   s32 selectedTargetId;
+   s32 abilityId;
+ 
+-  /// Fills the action's targets: the aimed unit, or the places within its
+-  /// range; with none, the unit defends.
+-  s32 BattleActionRun_SetTargets(s32 abilityId) {
+-    struct AbilityDefinition *ability = Ability_Get(abilityId);
+-    s32 mode = ability->targetMode;
+-    s32 includeDowned = 0;
+-    s32 targetCount;
+-    s32 partyCount;
+-    s32 enemyCount;
+-    s32 aimedPlace;
+-    s32 range;
+-    s32 place;
+-    s32 targetId;
+-
+-    switch (ability->effect) {
+-    case ABILITY_EFFECT_REVIVE:
+-    case ABILITY_EFFECT_REVIVE_HALF:
+-    case ABILITY_EFFECT_DEW:
+-      includeDowned = 1;
+-      break;
+-    }
+-    // No target mode, and the user alone: the aimed unit, as one target.
+-    switch (mode) {
+-    case ABILITY_TARGET_ONE:
+-      plan->targetOffset[0] = mode;
+-      plan->targetCount = 1;
+-      plan->targetIds[0] = selectedTargetId;
+-      plan->targetMultiplier[0] = 1;
+-      break;
+-    case ABILITY_TARGET_SELF:
+-      plan->targetOffset[0] = 0;
+-      plan->targetCount = 1;
+-      plan->targetIds[0] = selectedTargetId;
+-      plan->targetMultiplier[0] = 1;
+-      break;
+-    default:
+-      // The places within range of the aimed one, on its side.
+-      targetCount = 0;
+-      for (place = 0; battle->partyUnits[place] != BATTLE_UNIT_LIST_END;
+-           place++)
+-        ;
+-      partyCount = place;
+-      for (place = 0; battle->enemyIds[place] != BATTLE_UNIT_LIST_END; place++)
+-        ;
+-      enemyCount = place;
+-      aimedPlace = request->target & PLACE_INDEX_MASK;
+-      range = request->range;
+-      {
+-        s32 first = aimedPlace - range + 1;
+-        s32 last = aimedPlace + range - 1;
+-
+-        for (place = first; place <= last; place++) {
+-          if (place < 0)
+-            continue;
+-          // The enemies' side.
+-          if (request->target & PLACE_ENEMY_SIDE) {
+-            if (place >= enemyCount)
+-              continue;
+-            targetId = battle->enemyIds[place];
+-            if (targetId == BATTLE_UNIT_REMOVED)
+-              continue;
+-            if (!includeDowned && Unit_GetFar(targetId)->hp == 0)
+-              continue;
+-            plan->targetMultiplier[targetCount] = 1;
+-            plan->targetOffset[targetCount] = place - aimedPlace;
+-            plan->targetIds[targetCount] = targetId;
+-            targetCount++;
+-          } else {
+-            if (place >= partyCount)
+-              continue;
+-            targetId = battle->partyUnits[place];
+-            if (targetId == BATTLE_UNIT_REMOVED)
+-              continue;
+-            if (!includeDowned && Unit_GetFar(targetId)->hp == 0)
+-              continue;
+-            plan->targetMultiplier[targetCount] = 1;
+-            plan->targetOffset[targetCount] = place - aimedPlace;
+-            plan->targetIds[targetCount] = targetId;
+-            targetCount++;
+-          }
+-        }
+-      }
+-      plan->targetCount = targetCount;
+-      if (targetCount <= 0) {
+-        MessageArgument_PushFar(request->unitId, MESSAGE_ARGUMENT_ACTOR);
+-        BattleMessage_ShowAndWaitFar(MsgActorDefends);
+-        if (actor->defendLevel == 0)
+-          actor->defendLevel = DEFEND_NORMAL;
+-        return ACTION_REPORTED;
+-      }
+-    }
+-#ifdef UBFIX
+-    // Callers test only -1.
+-    return plan->targetCount;
+-#endif
+-  }
++#define BattleActionRun_SetTargets(abilityId) BattleActionRun_SetTargets(request, plan, actor, selectedTargetId, battle, abilityId)
+ 
+   // A fresh action run, and the debug defeat.
+   selectedTargetId = Battle_GetUnitAtPlace(request->target);
+@@ -736,3 +738,4 @@ s32 BattleActionRun_Build(struct BattleAction *request,
+   plan->command = request->command;
+   return 0;
+ }
++#undef BattleActionRun_SetTargets
+diff --git a/games/tbs/src/battle/battle_enemy_ai.c b/games/tbs/src/battle/battle_enemy_ai.c
+index 1fc25f9515..8293d07b88 100644
+--- a/games/tbs/src/battle/battle_enemy_ai.c
++++ b/games/tbs/src/battle/battle_enemy_ai.c
+@@ -7,6 +7,30 @@
+ /// The choices an enemy may fail to carry out before it defends instead.
+ #define AI_MAX_FAILED_CHOICES 16
+ 
++/// Picks a place in the action list from a 0-255 roll and eight weights:
++/// the first place whose running total passes the roll, else place 0.
++static s32 BattleEnemy_SelectWeightedAction(const u8 *weights) {
++  s32 roll;
++  s32 total;
++  s32 selectedAction;
++  s32 actionIndex;
++
++  roll = Battle_RandomFar() & 0xff;
++  total = weights[0];
++  selectedAction = 0;
++  actionIndex = 0;
++  if (roll >= total) {
++    while (++actionIndex <= 7) {
++      total += weights[actionIndex];
++      if (roll < total) {
++        selectedAction = actionIndex;
++        break;
++      }
++    }
++  }
++  return selectedAction;
++}
++
+ /// Chooses an enemy's action: one of the eight in its definition, picked by its
+ /// strategy, and a target worth it; if a pick fails after more than
+ /// AI_MAX_FAILED_CHOICES have failed before it, the enemy defends. acting is 0
+@@ -37,29 +61,6 @@ UNREAD_RESULT BattleAI_ChooseAction(struct BattleAction *request, s32 acting) {
+   u8 effect;
+   u8 targetMode;
+ 
+-  /// Picks a place in the action list from a 0-255 roll and eight weights:
+-  /// the first place whose running total passes the roll, else place 0.
+-  s32 BattleEnemy_SelectWeightedAction(const u8 *weights) {
+-    s32 roll;
+-    s32 total;
+-    s32 selectedAction;
+-    s32 actionIndex;
+-
+-    roll = Battle_RandomFar() & 0xff;
+-    total = weights[0];
+-    selectedAction = 0;
+-    actionIndex = 0;
+-    if (roll >= total) {
+-      while (++actionIndex <= 7) {
+-        total += weights[actionIndex];
+-        if (roll < total) {
+-          selectedAction = actionIndex;
+-          break;
+-        }
+-      }
+-    }
+-    return selectedAction;
+-  }
+ 
+   unit = Unit_GetFar(request->unitId);
+   needsChoice = itemsAllowed = 1;
+diff --git a/games/tbs/src/battle/battle_playback.c b/games/tbs/src/battle/battle_playback.c
+index 4c281bddba..b394813fc9 100644
+--- a/games/tbs/src/battle/battle_playback.c
++++ b/games/tbs/src/battle/battle_playback.c
+@@ -67,6 +67,14 @@ s32 BattlePlayback_SchedulePhase(s32 frames) {
+ #define FELLED_DISSOLVE_FIRST_FRAME 5
+ #define FELLED_DISSOLVE_STEPS 128
+ 
++/// Clears a sprite's tiles in OBJ VRAM, at its VRAM cache entry's offset;
++/// the last step of a fallen enemy's dissolve.
++static void BattleSprite_ClearTiles(struct Sprite * sprite, s32 unused) {
++  u8 *tiles = (u8 *)OBJ_VRAM0 + gVramCacheEntries[sprite->slot].offset;
++
++  Iwram_ClearWords(tiles, sprite->width * sprite->height);
++}
++
+ /// Plays the action's targets one at a time: resolves each with
+ /// BattleAbility_ApplyToTarget, then plays what it queued over the frames that
+ /// follow, without waiting.
+@@ -76,13 +84,6 @@ void BattlePlayback_Run(void) {
+   struct BattleState *battle = gBattleState;
+   struct BattlePlaybackState *events = &battle->playback;
+ 
+-  /// Clears a sprite's tiles in OBJ VRAM, at its VRAM cache entry's offset;
+-  /// the last step of a fallen enemy's dissolve.
+-  void BattleSprite_ClearTiles(struct Sprite * sprite, s32 unused) {
+-    u8 *tiles = (u8 *)OBJ_VRAM0 + gVramCacheEntries[sprite->slot].offset;
+-
+-    Iwram_ClearWords(tiles, sprite->width * sprite->height);
+-  }
+ 
+   // Idle until the effect's blow lands; ready once every target is played.
+   if (battle->playback.phase == BATTLE_PLAYBACK_PHASE_IDLE)
+diff --git a/games/tbs/src/battle/battle_turn.c b/games/tbs/src/battle/battle_turn.c
+index 915e9ab693..f2185cf434 100644
+--- a/games/tbs/src/battle/battle_turn.c
++++ b/games/tbs/src/battle/battle_turn.c
+@@ -357,29 +357,42 @@ struct BattleLinkHeader {
+   ((u32)((count) * 16 + LINK_PACKET_BYTES - 1) / LINK_PACKET_BYTES *           \
+    LINK_PACKET_BYTES)
+ 
+-/// Link battle: exchanges the turn's actions with the other console and appends
+-/// the opponent's, their units and targets seen from this side. Returns how
+-/// many were received, or -1 when the exchange fails.
+-s32 Battle_AppendLinkedActions(struct BattleAction *actions, s32 count) {
+-  struct BattleState *battle = gBattleState;
+-  s32 result = 0;
+-  s32 allocationSize = LINK_ACTIONS_BYTES(count);
+-  struct BattleLinkHeader *header =
+-      Heap_AllocEwram(sizeof(struct BattleLinkHeader));
+-  s32 index;
+-
+-  // Sends the header, then this console's actions. Both transfers share one
+-  // timeout of LINK_TRANSFER_TIMEOUT frames.
+-  s32 LinkBattle_SendActions(void) {
+-    s32 timeout;
+-    s32 disconnected;
+-    s32 status = Serial_StartSend(header, LINK_PACKET_BYTES);
+-
+-    disconnected = 0;
+-    timeout = LINK_TRANSFER_TIMEOUT;
++// Receives the header, then the other console's actions after ours. A
++// transfer that grows past its expected size, or ends short of it, fails.
++static s32 LinkBattle_ReceiveActions(struct BattleLinkHeader *header, struct BattleAction *actions, s32 count, s32 *result_) {
++  // gSerialReceivedSize changes under the serial interrupt and is volatile
++  // (serial.h), so every read here loads it again.
++  s32 timeout;
++  s32 disconnected;
++  s32 status = Serial_StartReceive(header);
++
++  disconnected = 0;
++  timeout = LINK_TRANSFER_TIMEOUT;
++  if (status == -1)
++    return status;
++  while (Serial_GetActiveTransfers()) {
++    if (gSerialReceivedSize > LINK_PACKET_BYTES)
++      return -1;
++    wait(1);
++    if (--timeout < 0)
++      return -1;
++    if ((gLinkStatus & LINK_BOTH_CONNECTED) != LINK_BOTH_CONNECTED) {
++      if (++disconnected > LINK_MAX_MISSED_FRAMES)
++        return -1;
++    } else {
++      disconnected = 0;
++    }
++  }
++  if (gSerialReceivedSize != LINK_PACKET_BYTES)
++    return -1;
++  *result_ = header->count;
++  if (header->count) {
++    status = Serial_StartReceive(actions + count);
+     if (status == -1)
+       return status;
+     while (Serial_GetActiveTransfers()) {
++      if (gSerialReceivedSize > LINK_ACTIONS_BYTES(*result_))
++        return -1;
+       wait(1);
+       if (--timeout < 0)
+         return -1;
+@@ -390,41 +403,39 @@ s32 Battle_AppendLinkedActions(struct BattleAction *actions, s32 count) {
+         disconnected = 0;
+       }
+     }
+-    if (allocationSize) {
+-      status = Serial_StartSend(actions, allocationSize);
+-      if (status == -1)
+-        return status;
+-      while (Serial_GetActiveTransfers()) {
+-        wait(1);
+-        if (--timeout < 0)
+-          return -1;
+-        if ((gLinkStatus & LINK_BOTH_CONNECTED) != LINK_BOTH_CONNECTED) {
+-          if (++disconnected > LINK_MAX_MISSED_FRAMES)
+-            return -1;
+-        } else {
+-          disconnected = 0;
+-        }
+-      }
+-    }
+-    return 0;
++    if (gSerialReceivedSize != LINK_ACTIONS_BYTES(*result_))
++      return -1;
+   }
++  return 0;
++}
+ 
+-  // Receives the header, then the other console's actions after ours. A
+-  // transfer that grows past its expected size, or ends short of it, fails.
+-  s32 LinkBattle_ReceiveActions(void) {
+-    // gSerialReceivedSize changes under the serial interrupt and is volatile
+-    // (serial.h), so every read here loads it again.
+-    s32 timeout;
+-    s32 disconnected;
+-    s32 status = Serial_StartReceive(header);
+-
+-    disconnected = 0;
+-    timeout = LINK_TRANSFER_TIMEOUT;
++// Sends the header, then this console's actions. Both transfers share one
++// timeout of LINK_TRANSFER_TIMEOUT frames.
++static s32 LinkBattle_SendActions(struct BattleLinkHeader *header, struct BattleAction *actions, s32 allocationSize) {
++  s32 timeout;
++  s32 disconnected;
++  s32 status = Serial_StartSend(header, LINK_PACKET_BYTES);
++
++  disconnected = 0;
++  timeout = LINK_TRANSFER_TIMEOUT;
++  if (status == -1)
++    return status;
++  while (Serial_GetActiveTransfers()) {
++    wait(1);
++    if (--timeout < 0)
++      return -1;
++    if ((gLinkStatus & LINK_BOTH_CONNECTED) != LINK_BOTH_CONNECTED) {
++      if (++disconnected > LINK_MAX_MISSED_FRAMES)
++        return -1;
++    } else {
++      disconnected = 0;
++    }
++  }
++  if (allocationSize) {
++    status = Serial_StartSend(actions, allocationSize);
+     if (status == -1)
+       return status;
+     while (Serial_GetActiveTransfers()) {
+-      if (gSerialReceivedSize > LINK_PACKET_BYTES)
+-        return -1;
+       wait(1);
+       if (--timeout < 0)
+         return -1;
+@@ -435,31 +446,24 @@ s32 Battle_AppendLinkedActions(struct BattleAction *actions, s32 count) {
+         disconnected = 0;
+       }
+     }
+-    if (gSerialReceivedSize != LINK_PACKET_BYTES)
+-      return -1;
+-    result = header->count;
+-    if (header->count) {
+-      status = Serial_StartReceive(actions + count);
+-      if (status == -1)
+-        return status;
+-      while (Serial_GetActiveTransfers()) {
+-        if (gSerialReceivedSize > LINK_ACTIONS_BYTES(result))
+-          return -1;
+-        wait(1);
+-        if (--timeout < 0)
+-          return -1;
+-        if ((gLinkStatus & LINK_BOTH_CONNECTED) != LINK_BOTH_CONNECTED) {
+-          if (++disconnected > LINK_MAX_MISSED_FRAMES)
+-            return -1;
+-        } else {
+-          disconnected = 0;
+-        }
+-      }
+-      if (gSerialReceivedSize != LINK_ACTIONS_BYTES(result))
+-        return -1;
+-    }
+-    return 0;
+   }
++  return 0;
++}
++
++/// Link battle: exchanges the turn's actions with the other console and appends
++/// the opponent's, their units and targets seen from this side. Returns how
++/// many were received, or -1 when the exchange fails.
++s32 Battle_AppendLinkedActions(struct BattleAction *actions, s32 count) {
++  struct BattleState *battle = gBattleState;
++  s32 result = 0;
++  s32 allocationSize = LINK_ACTIONS_BYTES(count);
++  struct BattleLinkHeader *header =
++      Heap_AllocEwram(sizeof(struct BattleLinkHeader));
++  s32 index;
++
++#define LinkBattle_SendActions() LinkBattle_SendActions(header, actions, allocationSize)
++
++#define LinkBattle_ReceiveActions() LinkBattle_ReceiveActions(header, actions, count, &result)
+ 
+   // Each action carries its unit's id as the opponent knows it.
+   for (index = 0; index < count; index++) {
+@@ -518,6 +522,8 @@ fail:
+   Heap_Release(header);
+   return -1;
+ }
++#undef LinkBattle_SendActions
++#undef LinkBattle_ReceiveActions
+ 
+ /// Copies WINDOW_PALETTE into HIGHLIGHT_PALETTE and BASIC_COLORS_PALETTE into
+ /// the palette before it, each channel moved by offset levels.
+diff --git a/games/tbs/src/battle_effect/battle_effect_starfield_fall.c b/games/tbs/src/battle_effect/battle_effect_starfield_fall.c
+index dd3f5785ba..8835c35ee0 100644
+--- a/games/tbs/src/battle_effect/battle_effect_starfield_fall.c
++++ b/games/tbs/src/battle_effect/battle_effect_starfield_fall.c
+@@ -134,6 +134,40 @@ void BattleEffect_RunOuterSpace(struct BattleEffectParams *args) {
+ /// (BLAST_PICTURE_SIZES): two sets, MOTE_SET_BYTES apart.
+ #define STARFIELD_FALL_MOTE_PICTURES (16 * 16 + 32 * 32 + 5 * 48 * 48)
+ 
++/// Starts a flame; the fall starts its own inline.
++static UNUSED void StarfieldFall_SpawnFlame(struct BattleEffectState *state, s32 x, s32 y) {
++  s32 i;
++
++  for (i = 0; i != STARFIELD_FALL_FLAME_COUNT; i++) {
++    struct Particle *flame = &state->particles[i];
++
++    if (flame->variant == -1) {
++      flame->variant = 0;
++      flame->x = x;
++      flame->y = y;
++      break;
++    }
++  }
++}
++
++/// Starts a landing where a fireball reaches the ground; it is never drawn.
++static void StarfieldFall_SpawnLanding(struct BattleEffectState *state, s32 x, s32 y, s32 velocityX) {
++  s32 i;
++
++  for (i = 0; i != STARFIELD_FALL_LANDINGS; i++) {
++    struct Particle *landing =
++        &state->particles[STARFIELD_FALL_FLAME_COUNT + i];
++
++    if (landing->variant == -1) {
++      landing->variant = 0;
++      landing->x = x;
++      landing->y = y;
++      landing->velocityX = velocityX;
++      break;
++    }
++  }
++}
++
+ /// Meteor and Outer Space: the fall through the starfield, then the burst.
+ void BattleEffect_RunStarfieldFall(struct BattleEffectParams *args, s32 mode) {
+   volatile u32 fill;
+@@ -144,39 +178,9 @@ void BattleEffect_RunStarfieldFall(struct BattleEffectParams *args, s32 mode) {
+   struct BattleEffectState *state;
+   void *colors = (void *)BG_PLTT;
+ 
+-  /// Starts a landing where a fireball reaches the ground; it is never drawn.
+-  void StarfieldFall_SpawnLanding(s32 x, s32 y, s32 velocityX) {
+-    s32 i;
+-
+-    for (i = 0; i != STARFIELD_FALL_LANDINGS; i++) {
+-      struct Particle *landing =
+-          &state->particles[STARFIELD_FALL_FLAME_COUNT + i];
+-
+-      if (landing->variant == -1) {
+-        landing->variant = 0;
+-        landing->x = x;
+-        landing->y = y;
+-        landing->velocityX = velocityX;
+-        break;
+-      }
+-    }
+-  }
+-
+-  /// Starts a flame; the fall starts its own inline.
+-  UNUSED void StarfieldFall_SpawnFlame(s32 x, s32 y) {
+-    s32 i;
+-
+-    for (i = 0; i != STARFIELD_FALL_FLAME_COUNT; i++) {
+-      struct Particle *flame = &state->particles[i];
++#define StarfieldFall_SpawnLanding(x, y, velocityX) StarfieldFall_SpawnLanding(state, x, y, velocityX)
+ 
+-      if (flame->variant == -1) {
+-        flame->variant = 0;
+-        flame->x = x;
+-        flame->y = y;
+-        break;
+-      }
+-    }
+-  }
++#define StarfieldFall_SpawnFlame(x, y) StarfieldFall_SpawnFlame(state, x, y)
+ 
+   struct SpritePlacement position;
+   s32 vector[3];
+@@ -346,7 +350,11 @@ void BattleEffect_RunStarfieldFall(struct BattleEffectParams *args, s32 mode) {
+       glow = dividend >> 2;
+       /* FAKEMATCH(barrier): hold set by an empty asm that reads value and
+        * clobbers r1 and r6. */
++#ifdef NATIVE_WEB
++      hold = value; // clang knows no ARM registers on WebAssembly
++#else
+       __asm__("" : "=r"(hold) : "r"(value) : "r1", "r6");
++#endif
+       line = (u16 *)(state->sheet + STARFIELD_FALL_BACKDROP_LINES);
+       if (mode == STARFIELD_FALL_OUTER_SPACE) {
+         if ((gKeysRepeat & (KEY_A | KEY_B)) && frame > 16)
+@@ -672,6 +680,8 @@ void BattleEffect_RunStarfieldFall(struct BattleEffectParams *args, s32 mode) {
+     Sprite_DestroyFar(state->sprites[0]);
+   BattleEffect_EndCanvasLayer();
+ }
++#undef StarfieldFall_SpawnLanding
++#undef StarfieldFall_SpawnFlame
+ 
+ #undef STARFIELD_FALL_EMBERS
+ #undef STARFIELD_FALL_FALL_FRAMES
+diff --git a/games/tbs/src/field/field_sequence_triggers.c b/games/tbs/src/field/field_sequence_triggers.c
+index a7d742205f..3a90ee8321 100644
+--- a/games/tbs/src/field/field_sequence_triggers.c
++++ b/games/tbs/src/field/field_sequence_triggers.c
+@@ -437,9 +437,9 @@ s32 Field_ExamineCell(s32 tile) {
+       // whose top 12 bits give its type: an item, coins, a Psynergy Stone, a
+       // message or a mimic.
+       searchResult = trigger->value;
+-      if ((searchResult & FIND_FUNCTION_BITS) != 0 ||
++      if (FIND_IS_FUNCTION(searchResult) ||
+           (searchResult & FIND_TYPE_MASK) == FIND_MESSAGE(0)) {
+-        if ((searchResult & FIND_FUNCTION_BITS) != 0) {
++        if (FIND_IS_FUNCTION(searchResult)) {
+           // A function.
+           if (GameFlag_IsConditionActive(condition) != 0)
+             ((void (*)(s32))trigger->value)(gMainRoutineState.leaderActorId);
+diff --git a/games/tbs/src/window/screens_battle_djinn_preview.c b/games/tbs/src/window/screens_battle_djinn_preview.c
+index a0bdb0c228..846d6c3d81 100644
+--- a/games/tbs/src/window/screens_battle_djinn_preview.c
++++ b/games/tbs/src/window/screens_battle_djinn_preview.c
+@@ -110,6 +110,35 @@ UNREAD_RESULT WindowSprite_CreateAbilityIcon(struct Window *window, s32 x,
+   }
+ }
+ 
++// Draws a rising or falling stat arrow at pixel (x, y) of the preview
++// window: a 16x16 sprite in a VRAM cache entry of its own, which the
++// window's sprite list frees with it (WINDOW_SPRITE_ICON).
++static void DjinnMenu_DrawStatArrow(struct Window *window, s32 x, s32 y, s32 rising) {
++  struct WindowSprite *sprite = WindowSprite_AcquireFree();
++  struct PreviewSprite *entry;
++  if (sprite) {
++    sprite->motion = WINDOW_SPRITE_MOTION_STILL;
++    sprite->kind = WINDOW_SPRITE_ICON;
++    sprite->index = VramCache_AllocEntry(2 * 2 * TILE_SIZE_4BPP);
++    entry = (struct PreviewSprite *)&sprite->sprite;
++    sprite->depth = OAM_DEPTH_WINDOW;
++    sprite->x = 120;
++    sprite->y = 120;
++    *(u32 *)&entry->attributes =
++        OBJ_SIZE_16X16 | OBJ_MODE(OBJ_MODE_SEMI_TRANSPARENT);
++    Io_Write32(0, &entry->tile.value);
++    /* FAKEMATCH(dead): advancing and restoring the captured window. */
++    window++;
++    window--;
++    entry->attributes.bits.x = window->x * 8 + x;
++    entry->attributes.bits.y = window->y * 8 + y;
++    entry->tile.bits.index = VramCache_Reload(
++        sprite->index,
++        (s32)(rising ? gDjinnMenu_ArrowUpTiles : gDjinnMenu_ArrowDownTiles));
++    WindowSprite_AppendToList(&window->sprites, sprite);
++  }
++}
++
+ /// Shows what setting or removing Djinni `encodedDjinn` (element << 8 | index)
+ /// would change for `member`: closes the preview window `window`, opens a new
+ /// one and returns it, or NULL when none could be opened. Page 0 compares the
+@@ -144,34 +173,7 @@ struct Window *BattleDjinnMenu_ShowChangePreview(struct Window *window,
+   s32 rising;
+   s32 i;
+ 
+-  // Draws a rising or falling stat arrow at pixel (x, y) of the preview
+-  // window: a 16x16 sprite in a VRAM cache entry of its own, which the
+-  // window's sprite list frees with it (WINDOW_SPRITE_ICON).
+-  void DjinnMenu_DrawStatArrow(s32 x, s32 y, s32 rising) {
+-    struct WindowSprite *sprite = WindowSprite_AcquireFree();
+-    struct PreviewSprite *entry;
+-    if (sprite) {
+-      sprite->motion = WINDOW_SPRITE_MOTION_STILL;
+-      sprite->kind = WINDOW_SPRITE_ICON;
+-      sprite->index = VramCache_AllocEntry(2 * 2 * TILE_SIZE_4BPP);
+-      entry = (struct PreviewSprite *)&sprite->sprite;
+-      sprite->depth = OAM_DEPTH_WINDOW;
+-      sprite->x = 120;
+-      sprite->y = 120;
+-      *(u32 *)&entry->attributes =
+-          OBJ_SIZE_16X16 | OBJ_MODE(OBJ_MODE_SEMI_TRANSPARENT);
+-      Io_Write32(0, &entry->tile.value);
+-      /* FAKEMATCH(dead): advancing and restoring the captured window. */
+-      window++;
+-      window--;
+-      entry->attributes.bits.x = window->x * 8 + x;
+-      entry->attributes.bits.y = window->y * 8 + y;
+-      entry->tile.bits.index = VramCache_Reload(
+-          sprite->index,
+-          (s32)(rising ? gDjinnMenu_ArrowUpTiles : gDjinnMenu_ArrowDownTiles));
+-      WindowSprite_AppendToList(&window->sprites, sprite);
+-    }
+-  }
++#define DjinnMenu_DrawStatArrow(x, y, rising) DjinnMenu_DrawStatArrow(window, x, y, rising)
+ 
+   unit = Unit_GetFar(member);
+   if (window != NULL)
+@@ -399,3 +401,4 @@ struct Window *BattleDjinnMenu_ShowChangePreview(struct Window *window,
+   Heap_Release(numberText);
+   return window;
+ }
++#undef DjinnMenu_DrawStatArrow
+diff --git a/games/tbs/src/window/screens_battle_party_commands.c b/games/tbs/src/window/screens_battle_party_commands.c
+index b7a8adc8ba..40a23b812e 100644
+--- a/games/tbs/src/window/screens_battle_party_commands.c
++++ b/games/tbs/src/window/screens_battle_party_commands.c
+@@ -35,6 +35,27 @@ s32 Battle_ClassifyEntryKind(const struct AbilityDefinition *act) {
+   return targetKind;
+ }
+ 
++// Keep the completion wait visible while the peer finishes its commands.
++// UB: declared to return a value it never returns.
++static s32 Link_DrawWaitingForOpponent(struct BattleMenuState *state) {
++  u16 data[64];
++  BATTLE_MENU_MESSAGE_COPY(MsgWaitingForOpponent, data,
++                           BATTLE_MENU_MESSAGE_CAPACITY);
++  Text_DrawWideStringAtOffset(data, state->timerWindow, 0, 4);
++#ifdef UBFIX
++  return 0;
++#endif
++}
++
++// An empty ID list clears every party panel's highlight and marks no unit
++// before the next actor is chosen.
++static void PartyStatus_ClearHighlights(void) {
++  u16 data[2];
++  data[0] = BATTLE_UNIT_LIST_END;
++  PartyStatus_HighlightMembers(data);
++  BattleHighlight_SetModesFar(data, HIGHLIGHT_SELECTED);
++}
++
+ /// Collects the party's commands for a turn into `commands`, one for each of
+ /// the `commandCount` units in `actors` (a party member with two actions is
+ /// listed twice), and returns how many it wrote: commandCount, 1 when the party
+@@ -65,14 +86,6 @@ s32 Battle_CollectPartyCommands(struct BattleAction *commands, u16 *actors,
+   s32 k = 0;
+   s32 priority;
+ 
+-  // An empty ID list clears every party panel's highlight and marks no unit
+-  // before the next actor is chosen.
+-  void PartyStatus_ClearHighlights(void) {
+-    u16 data[2];
+-    data[0] = BATTLE_UNIT_LIST_END;
+-    PartyStatus_HighlightMembers(data);
+-    BattleHighlight_SetModesFar(data, HIGHLIGHT_SELECTED);
+-  }
+ 
+   // Set up the shared command UI before the optional link handshake: VRAM
+   // for the chosen command's 32x32 icon (1 KB) and the party member's portrait,
+@@ -721,17 +734,7 @@ s32 Battle_CollectPartyCommands(struct BattleAction *commands, u16 *actors,
+   VramCache_FreeEntry(largeIconSlot);
+   Task_Remove(BattleMenu_Update);
+   if (state->linkTimer != 0) {
+-    // Keep the completion wait visible while the peer finishes its commands.
+-    // UB: declared to return a value it never returns.
+-    s32 Link_DrawWaitingForOpponent(void) {
+-      u16 data[64];
+-      BATTLE_MENU_MESSAGE_COPY(MsgWaitingForOpponent, data,
+-                               BATTLE_MENU_MESSAGE_CAPACITY);
+-      Text_DrawWideStringAtOffset(data, state->timerWindow, 0, 4);
+-#ifdef UBFIX
+-      return 0;
+-#endif
+-    }
++#define Link_DrawWaitingForOpponent() Link_DrawWaitingForOpponent(state)
+ 
+     // The wait message shows only when the countdown never opened its
+     // window, that is while the partner is still choosing; a timer window
+@@ -783,6 +786,7 @@ s32 Battle_CollectPartyCommands(struct BattleAction *commands, u16 *actors,
+   HeapSlot_Release(HEAP_SLOT_BATTLE_MENU);
+   return commandCount;
+ }
++#undef Link_DrawWaitingForOpponent
+ 
+ #undef FLEE_PRIORITY
+ #undef OVERFLOWED_PRIORITY
+diff --git a/games/tbs/src/window/window_windows.c b/games/tbs/src/window/window_windows.c
+index 15286cbac6..161a8742fc 100644
+--- a/games/tbs/src/window/window_windows.c
++++ b/games/tbs/src/window/window_windows.c
+@@ -106,6 +106,22 @@ void WindowSystem_InitField(void) {
+   WindowSystem_StartFieldUpdate();
+ }
+ 
++// Copies pixel rows 4 to 6 of tile sourceTile to rows 0 to 2 of
++// destinationTile and clears the rest of it. A GNU nested function, as in
++// The Lost Age: each call sets up the static chain (r9) it never reads.
++static s32 WindowSystem_CopyTileLowerRows(u32 sourceTile, u32 destinationTile) {
++  sourceTile &= TILE_NUMBER_MASK;
++  destinationTile &= TILE_NUMBER_MASK;
++  Dma_Set(BG_CHAR_BLOCK(0) + sourceTile * TILE_SIZE_4BPP +
++              4 * TILE_ROW_SIZE_4BPP,
++          BG_CHAR_BLOCK(0) + destinationTile * TILE_SIZE_4BPP,
++          DMA_COPY_HALFWORDS(4 * TILE_ROW_SIZE_4BPP / 2), REG_DMA3);
++  return Iwram_ClearWords(BG_CHAR_BLOCK(0) +
++                              destinationTile * TILE_SIZE_4BPP +
++                              3 * TILE_ROW_SIZE_4BPP,
++                          5 * TILE_ROW_SIZE_4BPP);
++}
++
+ /// Sets up the window system for battle, as WindowSystem_InitField does for the
+ /// field, and marks the state block as in battle (WINDOW_BATTLE).
+ void WindowSystem_InitBattle(s32 loadGlyphTiles) {
+@@ -115,21 +131,6 @@ void WindowSystem_InitBattle(s32 loadGlyphTiles) {
+ #endif
+   s32 tileIndex;
+ 
+-  // Copies pixel rows 4 to 6 of tile sourceTile to rows 0 to 2 of
+-  // destinationTile and clears the rest of it. A GNU nested function, as in
+-  // The Lost Age: each call sets up the static chain (r9) it never reads.
+-  s32 WindowSystem_CopyTileLowerRows(u32 sourceTile, u32 destinationTile) {
+-    sourceTile &= TILE_NUMBER_MASK;
+-    destinationTile &= TILE_NUMBER_MASK;
+-    Dma_Set(BG_CHAR_BLOCK(0) + sourceTile * TILE_SIZE_4BPP +
+-                4 * TILE_ROW_SIZE_4BPP,
+-            BG_CHAR_BLOCK(0) + destinationTile * TILE_SIZE_4BPP,
+-            DMA_COPY_HALFWORDS(4 * TILE_ROW_SIZE_4BPP / 2), REG_DMA3);
+-    return Iwram_ClearWords(BG_CHAR_BLOCK(0) +
+-                                destinationTile * TILE_SIZE_4BPP +
+-                                3 * TILE_ROW_SIZE_4BPP,
+-                            5 * TILE_ROW_SIZE_4BPP);
+-  }
+ 
+ #ifdef NATIVE
+   Screen_SetUiSafeArea(0);
+diff --git a/port/Makefile b/port/Makefile
+index b5d9e9419a..2126534d9e 100644
+--- a/port/Makefile
++++ b/port/Makefile
+@@ -6,6 +6,8 @@
+ #                                    # text and the object lists this reads
+ #   make -f port/Makefile            # out/native-tbs-en/tbs-native (SDL3)
+ #   make -f port/Makefile HEADLESS=1 # no SDL: frames go to PNG files
++#   make -f port/Makefile WEB=1      # out/web-tbs-en/: the browser build
++#                                    # (Emscripten; port/web.mk)
+ #
+ # See port/README.md.
+ 
+@@ -14,13 +16,16 @@ GAME     := tbs
+ DEFINE   := TBS_EDITION_EN
+ GBA      := out/$(EDITION)
+ HEADLESS ?= 0
+-BUILD    ?= out/native-$(EDITION)$(if $(filter 1,$(HEADLESS)),-headless)
++WEB      ?= 0
++BUILD    ?= out/$(if $(filter 1,$(WEB)),web,native)-$(EDITION)$(if $(filter 1,$(HEADLESS)),-headless)
+ 
+ # 32-bit Windows (MSYS2's MINGW32 shell): a PE image whose C symbols start
+ # with an underscore. The generated assembly gets the prefix after it is
+ # assembled (objcopy --prefix-symbols), the overlay and alias scripts take it
+ # from SYMBOL_PREFIX, and GCC lays out bitfields as on the GBA, not as MSVC.
+-ifeq ($(OS),Windows_NT)
++ifeq ($(WEB),1)
++# The web build: port/web.mk sets its own tools.
++else ifeq ($(OS),Windows_NT)
+ WINDOWS       := 1
+ EXE           := .exe
+ SYMBOL_PREFIX := _
+@@ -125,6 +130,10 @@ OVERLAY_RELOCS := $(foreach o,$(OVERLAYS),$(BUILD)/overlays/$(o).o)
+ 
+ PORT_SRCS := $(filter-out port/src/platform_%.c,$(wildcard port/src/*.c)) $(PLATFORM)
+ PORT_OBJS := $(PORT_SRCS:port/src/%.c=$(BUILD)/port/%.o)
++
++ifeq ($(WEB),1)
++include port/web.mk
++else
+ GEN_OBJS  := $(BUILD)/gen/ram_symbols.o $(BUILD)/gen/far_aliases.ld $(BUILD)/gen/overlay_table.o \
+              $(BUILD)/gen/far_tables.o $(BUILD)/gen/native_symbols.o
+ 
+@@ -183,4 +192,6 @@ $(BUILD)/gen/%.o: $(BUILD)/gen/%.s
+ $(BUILD)/gen/%.o: $(BUILD)/gen/%.c
+ 	$(CC) $(PORT_CFLAGS) -c -o $@ $<
+ 
++endif
++
+ -include $(shell find $(BUILD) -name '*.d' 2>/dev/null)
+diff --git a/port/README.md b/port/README.md
+index 901016ee56..82a2dc1996 100644
+--- a/port/README.md
++++ b/port/README.md
+@@ -125,6 +125,69 @@ slash.
+ The save is `tbs-native.sav` in the working directory (or `$TBS_SAVE`).
+ No ROM is read: everything comes from the repository's sources and assets.
+ 
++### Web
++
++The same C compiled to WebAssembly with Emscripten (`port/web.mk`), after the
++GBA build:
++
++```sh
++make -f port/Makefile WEB=1             # out/web-tbs-en/site/: index.html,
++                                        # index.js, index.wasm
++make -f port/Makefile WEB=1 HEADLESS=1  # out/web-tbs-en-headless/tbs-headless.js
++```
++
++Serve `site/` over HTTP (any static server: no threads, so no cross-origin
++isolation headers) and open it. SDL3's Emscripten port draws into a WebGL
++canvas; the page (`port/web/shell.html`) keeps the canvas the game's shape
++and takes `?width=` (else the window's shape picks 240, 256 or 288) and
++`?ui=`. Touch arrives as the mouse, as on the desktop. The save is kept in
++the browser (IndexedDB, mounted at `/save`, written through at each save).
++The headless build runs the smoke scripts under Node with the host's files
++(`node tbs-headless.js --script FILE --shots DIR`), and its shots match the
++desktop headless build's byte for byte: the way to check the web build.
++
++WebAssembly cannot do several things the desktop build relies on; the web
++build does them another way:
++
++- **Absolute symbols and linker scripts.** The RAM globals at their GBA
++  addresses, resource and message numbers and code sizes are absolute
++  symbols, and the far calls are linker aliases; a WebAssembly object has
++  neither. So the C is compiled to LLVM IR, unoptimized, and
++  `tools/web_fixll.py` puts the addresses in (`inttoptr`) and the aliases'
++  targets, then the IR is optimized and compiled.
++- **The ARM data assembly.** WebAssembly has no assembler for it: the GBA
++  build's own data objects are turned into IR (`tools/web_elf2ll.py`: each
++  section a packed global, each symbol an alias, each `R_ARM_ABS32` a
++  pointer); the generated tables likewise (`tools/web_gas2ll.py`).
++- **Overlays.** No `ld -r` or objcopy: every name an overlay defines is
++  renamed in the IR (`NAME__name`, the six entry points `NAME_Scene_...`), its
++  data put in section `novl_NAME` (bounded by `__start_` and `__stop_`) and a
++  list of its routines in `novlfn_NAME` (`tools/web_overlay.sh`,
++  `overlay_table.py --web`).
++- **The memory map.** Nothing of the program lies below 128 MB
++  (`GLOBAL_BASE`), so the GBA's regions are plain memory at their own
++  addresses.
++- **Routines are numbers, not addresses**, from 0x10000 (`TABLE_BASE`), above
++  the message numbers the scene tables keep beside them
++  (`TRIGGER_RESULT_MESSAGE_END`); a search result is a routine when it is in
++  0x10000 to 0xfffff as well (`FIND_IS_FUNCTION`).
++- **Code copied to RAM** cannot run there. A DMA of a routine writes a marker
++  (a tag and the routine's number) where the desktop build writes a jump,
++  and `web_fixll.py` sends every indirect call through `Native_FnPtr`, which
++  turns a marker back into the routine; a call to an address with no marker
++  (the battle effects' built blitters) is skipped, as the desktop build runs
++  them as empty stubs. C that declares a routine as an array (to copy it) is
++  given the function.
++- **Types.** WebAssembly checks every call's type. Indirect calls of another
++  type (tasks stored as `void (*)(void)`) need `EMULATE_FUNCTION_POINTER_CASTS`;
++  direct calls to a routine declared with no or a stale prototype are
++  rewritten to the definition's type (`web_fixll.py`, from the table of
++  routines it writes with `--functions`). Clang has no GCC nested functions:
++  the eleven the game had are now file-level functions.
++- **The frame loop** never returns, so Asyncify suspends it at each frame
++  (`Web_WaitFrame` in `platform_sdl.c`: the next display refresh, with a
++  timer as a backstop where the browser holds refreshes back).
++
+ ## How it works
+ 
+ - **Same addresses as the GBA.** EWRAM, IWRAM, I/O, palette, VRAM and OAM are
+diff --git a/port/include/native/web_fixups.h b/port/include/native/web_fixups.h
+new file mode 100644
+index 0000000000..9d68a52407
+--- /dev/null
++++ b/port/include/native/web_fixups.h
+@@ -0,0 +1,8 @@
++/// @file
++/// Forced into every game file of the web build (port/web.mk): what clang
++/// rejects where GCC only warns.
++
++/// Called before its definition (scene/shared/colosso_item_icon.c, included
++/// after the scene's code): GCC takes the implicit declaration, clang calls
++/// the definition's differing type an error.
++void Colosso_ShowItemIcon(int id, int item);
+diff --git a/port/src/native_flash.c b/port/src/native_flash.c
+index 3fe838e195..ac9a5a465d 100644
+--- a/port/src/native_flash.c
++++ b/port/src/native_flash.c
+@@ -5,6 +5,10 @@
+ 
+ #include "native/native.h"
+ 
++#ifdef __EMSCRIPTEN__
++#include <emscripten.h>
++#endif
++
+ #include <stdio.h>
+ #include <stdlib.h>
+ 
+@@ -17,7 +21,12 @@ static int sLoaded;
+ static const char *Flash_Path(void) {
+   const char *path = getenv("TBS_SAVE");
+ 
++#ifdef __EMSCRIPTEN__
++  // The page mounts the browser's storage (IndexedDB) at /save.
++  return path && *path ? path : "/save/tbs-arena.sav";
++#else
+   return path && *path ? path : "tbs-native.sav";
++#endif
+ }
+ 
+ static void Flash_Load(void) {
+@@ -44,6 +53,13 @@ static void Flash_Store(void) {
+   }
+   fwrite(sFlash, 1, sizeof(sFlash), f);
+   fclose(f);
++#ifdef __EMSCRIPTEN__
++  // Write the browser's copy through to IndexedDB now, not at page close.
++  EM_ASM(FS.syncfs(false, function(error) {
++    if (error)
++      console.error('save not stored', error);
++  }););
++#endif
+ }
+ 
+ static u16 Native_EraseFlashSector(u16 sector) {
+diff --git a/port/src/native_platform.c b/port/src/native_platform.c
+index 7c51df7d07..e5285fa279 100644
+--- a/port/src/native_platform.c
++++ b/port/src/native_platform.c
+@@ -13,7 +13,9 @@
+ #include <stdarg.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+-#ifdef _WIN32
++#ifdef __EMSCRIPTEN__
++#include <emscripten.h>
++#elif defined(_WIN32)
+ #include <process.h>
+ #include <windows.h>
+ #else
+@@ -25,7 +27,15 @@ u32 gNativeFrame;
+ 
+ // --- memory ------------------------------------------------------------------
+ 
+-#ifdef _WIN32
++#ifdef __EMSCRIPTEN__
++// The web build: the regions are part of the WebAssembly memory, which holds
++// nothing of the program below 128 MB (port/web.mk, GLOBAL_BASE), and start
++// as zeros.
++static void MapRegion(u32 base, u32 size) {
++  (void)base;
++  (void)size;
++}
++#elif defined(_WIN32)
+ static void MapRegion(u32 base, u32 size) {
+   // Reserved and committed at the GBA address (64 KB granularity; the image
+   // is linked at 0x08000000, clear of these regions).
+@@ -70,6 +80,118 @@ void Native_MapMemory(void) {
+   MapRegion(OAM_BASE, OAM_SIZE);
+ }
+ 
++#ifdef __EMSCRIPTEN__
++// The web build: a routine's address is its number in the function table,
++// which starts at 0x10000 (port/web.mk, TABLE_BASE) so that it is never taken
++// for a message number (TRIGGER_RESULT_MESSAGE_END), and stays below every GBA
++// region and every piece of data.
++#define WEB_FUNCTION_BASE 0x00010000u
++#define WEB_FUNCTION_LIMIT 0x00100000u
++
++int Native_IsCode(u32 address) {
++  return address >= WEB_FUNCTION_BASE && address < WEB_FUNCTION_LIMIT;
++}
++
++/// Each routine's overlay (its index + 1), by function table index; built
++/// from the overlays' routine lists (port/tools/web_fixll.py) at start-up.
++static u8 *sFunctionOverlay;
++static u32 sFunctionLimit;
++
++static void Overlay_IndexFunctions(void) {
++  int i;
++
++  for (i = 0; i < gNativeOverlayCount; i++) {
++    void **f = (void **)gNativeOverlays[i].textStart;
++
++    for (; f && f < (void **)gNativeOverlays[i].textEnd; f++)
++      if ((u32)(uintptr_t)*f >= sFunctionLimit)
++        sFunctionLimit = (u32)(uintptr_t)*f + 1;
++  }
++  sFunctionOverlay = calloc(sFunctionLimit + 1, 1);
++  for (i = 0; i < gNativeOverlayCount; i++) {
++    void **f = (void **)gNativeOverlays[i].textStart;
++
++    for (; f && f < (void **)gNativeOverlays[i].textEnd; f++)
++      sFunctionOverlay[(u32)(uintptr_t)*f] = (u8)(i + 1);
++  }
++}
++
++int Native_IsOverlayCode(unsigned address) {
++  return address < sFunctionLimit && sFunctionOverlay[address] != 0;
++}
++
++/// Routines the game copied to RAM: WebAssembly cannot call an address in
++/// RAM, so a copy writes a marker there instead of the code (Native_DmaStart),
++/// the routine's number after a tag, as the desktop build writes a jump; the
++/// marker travels with any later copy of those bytes. Every indirect call
++/// asks Native_FnPtr first (port/tools/web_fixll.py routes them through it).
++#define RAM_CODE_TAG 0xc0de5eedu
++
++static void RamCode_Record(u32 at, u32 routine) {
++  u32 *marker = (u32 *)(uintptr_t)at;
++
++  marker[0] = RAM_CODE_TAG;
++  marker[1] = routine;
++}
++
++static u32 RamCode_Find(u32 at) {
++  const u32 *marker = (const u32 *)(uintptr_t)at;
++
++  // In RAM, or on the stack (a DMA into a local buffer), which the web build
++  // keeps above the GBA's regions, among its data.
++  if ((at & 3) || at < EWRAM_BASE || at + 8 > (u32)EM_ASM_INT(return HEAPU8.length))
++    return 0;
++  return marker[0] == RAM_CODE_TAG ? marker[1] : 0;
++}
++
++/// The function table's end (its first number past the last routine).
++EM_JS(u32, Web_FunctionTableEnd, (void), {
++  return wasmExports["__indirect_function_table"].length;
++});
++
++/// Whether a skipped call to `at` is the first: each address is logged once
++/// (the battle effects' blitters are skipped every frame), the first 32.
++static int Web_FirstMiss(u32 at) {
++  static u32 seen[32];
++  static int count;
++  int i;
++
++  for (i = 0; i < count; i++)
++    if (seen[i] == at)
++      return 0;
++  if (count == 32)
++    return 0;
++  seen[count++] = at;
++  return 1;
++}
++
++void *Native_FnPtr(void *target, void *stub) {
++  u32 at = (u32)(uintptr_t)target, routine;
++  static u32 sTableEnd;
++
++  if (!sTableEnd)
++    sTableEnd = Web_FunctionTableEnd();
++  if (at >= WEB_FUNCTION_BASE && at < sTableEnd)
++    return target; // a routine
++  if (at < WEB_FUNCTION_LIMIT) {
++    // Not a routine: null (which traps here as on the GBA it would crash)
++    // or a stray number, skipped like an address nothing was copied to.
++    if (at == 0)
++      return target;
++    if (Web_FirstMiss(at))
++      Native_Log("call to 0x%08x: not a routine; skipped", at);
++    return stub;
++  }
++  routine = RamCode_Find(at);
++  if (routine)
++    return (void *)(uintptr_t)routine;
++  // Nothing copied there: built code (the battle effects' blitters, which the
++  // native build runs as empty stubs too), or a bad pointer.
++  if (Web_FirstMiss(at))
++    Native_Log("call to 0x%08x: no routine copied there; skipped", at);
++  return stub;
++}
++#else
+ // The image's code: from its start to the end of its text section (the
+ // overlays' code is linked into the same section).
+ #ifdef _WIN32
+@@ -100,10 +222,11 @@ int Native_IsOverlayCode(unsigned address) {
+   }
+   return 0;
+ }
++#endif
+ 
+ // --- DMA -----------------------------------------------------------------------
+ 
+-#ifdef _WIN32
++#if defined(_WIN32) && !defined(__EMSCRIPTEN__)
+ #define LOWEST_HOST_ADDRESS 0x00010000u // Windows maps nothing below 64 KB
+ #else
+ #define LOWEST_HOST_ADDRESS 0x02000000u
+@@ -202,12 +325,16 @@ void Native_DmaStart(volatile void *channel, u32 source, u32 destination,
+   // A copy of a routine to RAM, to run it there: write a jump to the
+   // routine instead (mov eax, routine; jmp eax).
+   if (Native_IsCode(source) && ((control >> 23) & 3) == 0) {
++#ifdef __EMSCRIPTEN__
++    RamCode_Record(destination, source);
++#else
+     u8 *at = (u8 *)(uintptr_t)destination;
+ 
+     at[0] = 0xb8;
+     memcpy(at + 1, &source, 4);
+     at[5] = 0xff;
+     at[6] = 0xe0;
++#endif
+     IO_REG32(offset + 8) &= ~DMA_ENABLE_BIT;
+     return;
+   }
+@@ -362,7 +489,11 @@ static char **sArgv;
+ void Native_SoftReset(void) {
+   Native_Log("soft reset: restarting");
+   Platform_Shutdown();
+-#ifdef _WIN32
++#ifdef __EMSCRIPTEN__
++  EM_ASM(location.reload());
++  for (;;)
++    emscripten_sleep(1000);
++#elif defined(_WIN32)
+   {
+     char self[MAX_PATH];
+ 
+@@ -449,7 +580,7 @@ void Native_Fatal(const char *format, ...) {
+ 
+ void System_Initialize(void);
+ 
+-#ifdef _WIN32
++#if defined(_WIN32) && !defined(__EMSCRIPTEN__)
+ /// A crash: where it happened, for addr2line (Windows has no core dump).
+ static LONG WINAPI Native_Crash(EXCEPTION_POINTERS *info) {
+   EXCEPTION_RECORD *r = info->ExceptionRecord;
+@@ -467,7 +598,7 @@ static LONG WINAPI Native_Crash(EXCEPTION_POINTERS *info) {
+ 
+ int main(int argc, char **argv) {
+   sArgv = argv;
+-#ifdef _WIN32
++#if defined(_WIN32) && !defined(__EMSCRIPTEN__)
+   SetUnhandledExceptionFilter(Native_Crash);
+ #endif
+   // The GBA regions first, before the platform loads libraries that could
+@@ -478,6 +609,9 @@ int main(int argc, char **argv) {
+   if (Platform_Init(argc, argv) != 0)
+     return 1;
+   Overlay_Snapshot();
++#ifdef __EMSCRIPTEN__
++  Overlay_IndexFunctions();
++#endif
+   IO_REG16(REG_KEYINPUT_OFFSET) = 0x3ff;
+   // System_Entry: the stacks are the host's; the game starts here and never
+   // returns.
+diff --git a/port/src/platform_sdl.c b/port/src/platform_sdl.c
+index 0e83087a1c..d9b563add4 100644
+--- a/port/src/platform_sdl.c
++++ b/port/src/platform_sdl.c
+@@ -15,6 +15,38 @@
+ 
+ #include <SDL3/SDL.h>
+ #include <stdlib.h>
++#ifdef __EMSCRIPTEN__
++#include <emscripten.h>
++
++/// The web build's frame wait: gives the browser the thread until the
++/// display's next refresh at or after `target` (performance.now() time, in
++/// milliseconds), so the page draws the frame and takes input. The game's
++/// loop is suspended meanwhile (Asyncify) and carries on from here.
++EM_ASYNC_JS(void, Web_WaitFrame, (double target), {
++  await new Promise(function(resolve) {
++    var done = false;
++    function tick() {
++      if (done)
++        return;
++      if (performance.now() >= target - 2) {
++        done = true;
++        resolve();
++      } else {
++        requestAnimationFrame(tick);
++      }
++    }
++    requestAnimationFrame(tick);
++    // A backstop where the browser holds back display refreshes (a hidden or
++    // background page): a timer, which it slows down instead.
++    setTimeout(function() {
++      if (!done) {
++        done = true;
++        resolve();
++      }
++    }, Math.max(0, target - performance.now()) + 20);
++  });
++});
++#endif
+ 
+ static SDL_Window *sWindow;
+ static SDL_Renderer *sRenderer;
+@@ -63,6 +95,11 @@ int Platform_Init(int argc, char **argv) {
+   }
+   SDL_SetTextureScaleMode(sTexture, SDL_SCALEMODE_NEAREST);
+   sNextFrame = SDL_GetTicksNS();
++#ifdef __EMSCRIPTEN__
++  // The page lays the canvas out (port/web/shell.html); the picture keeps
++  // whole-pixel steps inside it.
++  SDL_SetRenderVSync(sRenderer, 0);
++#endif
+   return 0;
+ }
+ 
+@@ -129,6 +166,18 @@ void Platform_Present(const u32 *frame) {
+   keys = SDL_GetKeyboardState(NULL);
+   // Pace to the GBA's frame rate unless Tab is held.
+   sNextFrame += FRAME_NS;
++#ifdef __EMSCRIPTEN__
++  {
++    Uint64 now = SDL_GetTicksNS();
++
++    if (keys[SDL_SCANCODE_TAB] ||
++        (now > sNextFrame && now - sNextFrame > FRAME_NS * 4))
++      sNextFrame = now;
++    Web_WaitFrame(emscripten_get_now() +
++                  (double)(sNextFrame > now ? sNextFrame - now : 0) / 1e6);
++    return;
++  }
++#endif
+   if (!keys[SDL_SCANCODE_TAB]) {
+     Uint64 now = SDL_GetTicksNS();
+ 
+@@ -190,7 +239,12 @@ u16 Platform_ReadKeys(void) {
+   return keys;
+ }
+ 
++#ifdef __EMSCRIPTEN__
++// A page is closed, not quit: Escape and the window's close do nothing.
++int Platform_ShouldQuit(void) { return 0; }
++#else
+ int Platform_ShouldQuit(void) { return sQuit; }
++#endif
+ 
+ void Platform_Shutdown(void) {
+   if (sGamepad)
+diff --git a/port/tools/overlay_table.py b/port/tools/overlay_table.py
+index fbd469bfa5..290d5977ea 100644
+--- a/port/tools/overlay_table.py
++++ b/port/tools/overlay_table.py
+@@ -4,7 +4,14 @@ resource number (OverlayId_NAME, from gamepak/resource_directory.s), its six
+ entry points and the bounds of its code, data and BSS (symbols that
+ port/tools/overlay_object.py adds at each section's start and end).
+ 
+-usage: overlay_table.py OUTPUT.c NAME...
++usage: overlay_table.py OUTPUT.c [--web] NAME...
++
++--web: the web build's table (port/web.mk). Its overlays have no code in
++memory: textStart and textEnd bound a list of the overlay's routines
++(section novlfn_NAME), and dataStart and dataEnd its data and BSS together
++(section novl_NAME, restored at each load); bssStart and bssEnd are null.
++Both sections are found by the linker's __start_ and __stop_ names, weak
++because an overlay can have none.
+ """
+ import sys
+ 
+@@ -13,6 +20,8 @@ ENTRY = ['Scene_Initialize', 'Scene_GetEntrances', 'Scene_GetExits',
+ 
+ def main():
+     output, names = sys.argv[1], sys.argv[2:]
++    if names and names[0] == '--web':
++        return web(output, names[1:])
+     out = ['// Written by port/tools/overlay_table.py: do not edit.',
+            '#include "native/overlay.h"', '']
+     for n in names:
+@@ -34,4 +43,25 @@ def main():
+     out.append(f'const int gNativeOverlayCount = {len(names)};')
+     open(output, 'w').write('\n'.join(out) + '\n')
+ 
++def web(output, names):
++    out = ['// Written by port/tools/overlay_table.py --web: do not edit.',
++           '#include "native/overlay.h"', '',
++           '#define WEAK __attribute__((weak))']
++    for n in names:
++        out.append(f'extern char OverlayId_{n}[];')
++        for e in ENTRY:
++            out.append(f'extern void {n}_{e}(void);')
++        for sec in (f'novl_{n}', f'novlfn_{n}'):
++            out.append(f'extern char __start_{sec}[] WEAK, __stop_{sec}[] WEAK;')
++    out.append('')
++    out.append('const struct NativeOverlay gNativeOverlays[] = {')
++    for n in names:
++        entries = ', '.join(f'{n}_{e}' for e in ENTRY)
++        out.append(f'  {{"{n}", (unsigned)OverlayId_{n}, {{{entries}}},')
++        out.append(f'   __start_novlfn_{n}, __stop_novlfn_{n},')
++        out.append(f'   __start_novl_{n}, __stop_novl_{n}, 0, 0}},')
++    out.append('};')
++    out.append(f'const int gNativeOverlayCount = {len(names)};')
++    open(output, 'w').write(chr(10).join(out) + chr(10))
++
+ main()
+diff --git a/port/tools/web_elf2ll.py b/port/tools/web_elf2ll.py
+new file mode 100644
+index 0000000000..3668c5b6e8
+--- /dev/null
++++ b/port/tools/web_elf2ll.py
+@@ -0,0 +1,238 @@
++#!/usr/bin/env python3
++"""Turn one of the GBA build's data-only objects (ARM ELF) into LLVM IR for
++the web build.
++
++The web build cannot assemble the game's ARM assembly for WebAssembly, and
++its data is already assembled: the GBA build's object holds the bytes, the
++symbols and the relocations. Each allocated section becomes one packed IR
++global (byte runs, with a pointer wherever an R_ARM_ABS32 relocation is);
++each symbol becomes an alias at its offset. A relocation against a symbol
++that is a routine (named in FUNCTIONS) becomes a function pointer; against
++any other undefined name, an external global (web_fixll.py later turns an
++absolute name into its address). 16- and 8-bit relocations must name an
++absolute symbol (ABS: NAME VALUE lines) and are written as numbers.
++
++usage: web_elf2ll.py INPUT.o OUTPUT.ll FUNCTIONS ABS [SECTION_PREFIX]
++"""
++import os
++import struct
++import sys
++import zlib
++
++R_ARM_ABS32, R_ARM_ABS16, R_ARM_ABS8, R_ARM_V4BX = 2, 5, 8, 40
++SHT_PROGBITS, SHT_SYMTAB, SHT_NOBITS, SHT_REL = 1, 2, 8, 9
++SHF_ALLOC = 2
++SHN_UNDEF, SHN_ABS, SHN_COMMON = 0, 0xfff1, 0xfff2
++
++
++class Elf:
++    def __init__(self, path):
++        self.data = open(path, 'rb').read()
++        d = self.data
++        if d[:4] != b'\x7fELF' or d[4] != 1 or d[5] != 1:
++            raise SystemExit(f'{path}: not a 32-bit little-endian ELF')
++        shoff, = struct.unpack_from('<I', d, 0x20)
++        shentsize, shnum, shstrndx = struct.unpack_from('<HHH', d, 0x2e)
++        self.sections = []
++        for i in range(shnum):
++            (name, type_, flags, addr, offset, size, link, info, align,
++             entsize) = struct.unpack_from('<10I', d, shoff + i * shentsize)
++            self.sections.append(dict(name=name, type=type_, flags=flags,
++                                      offset=offset, size=size, link=link,
++                                      info=info, align=max(align, 1),
++                                      entsize=entsize))
++        strtab = self.sections[shstrndx]
++        for s in self.sections:
++            s['name'] = self.string(strtab, s['name'])
++        self.symbols = []
++        for s in self.sections:
++            if s['type'] != SHT_SYMTAB:
++                continue
++            names = self.sections[s['link']]
++            for k in range(s['size'] // 16):
++                name, value, size, info, other, shndx = struct.unpack_from(
++                    '<IIIBBH', d, s['offset'] + k * 16)
++                self.symbols.append(dict(name=self.string(names, name),
++                                         value=value, size=size,
++                                         bind=info >> 4, type=info & 15,
++                                         shndx=shndx))
++
++    def string(self, section, offset):
++        start = section['offset'] + offset
++        end = self.data.index(b'\0', start)
++        return self.data[start:end].decode()
++
++    def contents(self, section):
++        if section['type'] == SHT_NOBITS:
++            return bytes(section['size'])
++        return self.data[section['offset']:section['offset'] + section['size']]
++
++    def relocations(self, index):
++        out = []
++        for s in self.sections:
++            if s['type'] == SHT_REL and s['info'] == index:
++                for k in range(s['size'] // 8):
++                    offset, info = struct.unpack_from('<II', self.data,
++                                                      s['offset'] + k * 8)
++                    out.append((offset, info & 0xff, info >> 8))
++        return sorted(out)
++
++
++def ir_name(name):
++    if all(c.isalnum() or c in '_.$' for c in name) and not name[0].isdigit():
++        return '@' + name
++    return '@"' + name.replace('"', '\\22') + '"'
++
++
++def ir_bytes(raw):
++    out = []
++    for b in raw:
++        c = chr(b)
++        if 0x20 <= b < 0x7f and c not in '"\\':
++            out.append(c)
++        else:
++            out.append('\\%02X' % b)
++    return 'c"' + ''.join(out) + '"'
++
++
++def load_names(path):
++    with open(path) as f:
++        return set(line.strip() for line in f if line.strip())
++
++
++def load_abs(path):
++    table = {}
++    with open(path) as f:
++        for line in f:
++            parts = line.split()
++            if len(parts) == 2:
++                table[parts[0]] = int(parts[1], 0)
++    return table
++
++
++def main():
++    inp, outp, functions_path, abs_path = sys.argv[1:5]
++    section_attr = sys.argv[5] if len(sys.argv) > 5 else ''
++    elf = Elf(inp)
++    functions = load_names(functions_path)
++    absolute = load_abs(abs_path)
++    tag = 'd%08x' % zlib.crc32(inp.replace(chr(92), '/').encode())
++    for s in elf.symbols:
++        if s['shndx'] == SHN_ABS and s['bind'] != 0 and s['name']:
++            absolute[s['name']] = s['value']
++
++    alloc = [i for i, s in enumerate(elf.sections)
++             if s['flags'] & SHF_ALLOC and s['type'] in (SHT_PROGBITS, SHT_NOBITS)
++             and s['size']]
++    globals_of = {i: f'@__{tag}_{i}' for i in alloc}
++    externals = {}
++    lines = []
++
++    def target(sym, addend, where):
++        """The IR constant for symbol + addend (a pointer)."""
++        name = sym['name']
++        if sym['shndx'] == SHN_ABS or (sym['shndx'] == SHN_UNDEF and name in absolute):
++            value = (absolute.get(name, sym['value']) + addend) & 0xffffffff
++            return f'inttoptr (i32 {value} to ptr)'
++        if sym['shndx'] == SHN_UNDEF:
++            if name in functions:
++                externals[name] = f'declare void {ir_name(name)}()'
++                if addend not in (0, 1):
++                    raise SystemExit(f'{inp}: {where}: routine {name}+{addend}')
++                return ir_name(name)
++            externals.setdefault(name, f'{ir_name(name)} = external global i8')
++            base = ir_name(name)
++        elif sym['shndx'] in globals_of:
++            base = globals_of[sym['shndx']]
++            addend += sym['value']
++        else:
++            raise SystemExit(f'{inp}: {where}: symbol {name!r} in section '
++                             f'{sym["shndx"]}')
++        if addend:
++            return f'getelementptr (i8, ptr {base}, i32 {addend})'
++        return base
++
++    for i in alloc:
++        sec = elf.sections[i]
++        raw = bytearray(elf.contents(sec))
++        fields = []
++        pos = 0
++        for offset, rtype, symindex in elf.relocations(i):
++            sym = elf.symbols[symindex]
++            where = f'{sec["name"]}+0x{offset:x}'
++            if rtype == R_ARM_V4BX:
++                continue
++            if rtype == R_ARM_ABS32:
++                addend, = struct.unpack_from('<i', raw, offset)
++                value = target(sym, addend, where)
++                if value.startswith('inttoptr (i32 '):
++                    number = int(value.split()[2])
++                    struct.pack_into('<I', raw, offset, number)
++                    continue
++                if offset > pos:
++                    fields.append(('b', bytes(raw[pos:offset])))
++                fields.append(('p', value))
++                pos = offset + 4
++            elif rtype in (R_ARM_ABS16, R_ARM_ABS8):
++                width = 2 if rtype == R_ARM_ABS16 else 1
++                fmt = '<H' if width == 2 else '<B'
++                addend, = struct.unpack_from(fmt, raw, offset)
++                name = sym['name']
++                if sym['shndx'] != SHN_ABS and name not in absolute:
++                    raise SystemExit(f'{inp}: {where}: {width * 8}-bit '
++                                     f'relocation against {name!r}')
++                value = absolute.get(name, sym['value']) + addend
++                struct.pack_into(fmt, raw, offset, value & (0xffff if width == 2 else 0xff))
++            else:
++                raise SystemExit(f'{inp}: {where}: relocation type {rtype} '
++                                 f'(code, not data)')
++        if pos < len(raw):
++            fields.append(('b', bytes(raw[pos:])))
++        if sec['type'] == SHT_NOBITS and not any(k == 'p' for k, _ in fields):
++            body = f'[{sec["size"]} x i8] zeroinitializer'
++        else:
++            types, values = [], []
++            for kind, value in fields:
++                if kind == 'b':
++                    types.append(f'[{len(value)} x i8]')
++                    if any(value):
++                        values.append(f'[{len(value)} x i8] {ir_bytes(value)}')
++                    else:
++                        values.append(f'[{len(value)} x i8] zeroinitializer')
++                else:
++                    types.append('ptr')
++                    values.append(f'ptr {value}')
++            body = f'<{{ {", ".join(types)} }}> <{{ {", ".join(values)} }}>'
++        attrs = f', section "{section_attr}"' if section_attr else ''
++        lines.append(f'{globals_of[i]} = internal global {body}{attrs}, '
++                     f'align {min(sec["align"], 16)}')
++
++    defined = set()
++    for s in elf.symbols:
++        if not s['name'] or s['name'].startswith('$') or s['type'] in (3, 4):
++            continue  # mapping symbols, sections, files
++        if s['shndx'] not in globals_of:
++            continue
++        linkage = '' if s['bind'] == 1 else ('weak ' if s['bind'] == 2 else 'internal ')
++        if linkage == 'internal ':
++            continue  # local labels: reached through their section
++        if s['name'] in defined:
++            continue
++        defined.add(s['name'])
++        base = globals_of[s['shndx']]
++        if s['value']:
++            value = f'getelementptr (i8, ptr {base}, i32 {s["value"]})'
++        else:
++            value = base
++        lines.append(f'{ir_name(s["name"])} = {linkage}alias i8, ptr {value}')
++
++    out = ['; Written by port/tools/web_elf2ll.py from ' + inp.replace('\\', '/'),
++           'target triple = "wasm32-unknown-emscripten"', '']
++    out += [v for k, v in sorted(externals.items()) if k not in defined]
++    out += lines
++    with open(outp + '.tmp', 'w') as f:
++        f.write('\n'.join(out) + '\n')
++    os.replace(outp + '.tmp', outp)
++
++
++main()
+diff --git a/port/tools/web_fixll.py b/port/tools/web_fixll.py
+new file mode 100644
+index 0000000000..2e70e28d6d
+--- /dev/null
++++ b/port/tools/web_fixll.py
+@@ -0,0 +1,571 @@
++#!/usr/bin/env python3
++"""Rewrite one module of LLVM IR (from clang -S -emit-llvm, or web_elf2ll.py)
++for the web build. What the native build gets from its linker and from
++running code out of RAM, the web build does here:
++
++  * absolute names (ABS: the RAM globals at their GBA addresses, resource
++    and overlay numbers, code sizes) become `inttoptr (i32 ADDRESS to ptr)`
++    wherever the module uses them, and their declarations go;
++  * the far-call aliases (ALIASES: NameFar for Name, an overlay import for
++    its target) become the routine's own name;
++  * a routine the C declares as an array (the code it copies to RAM) is
++    declared as the function it is (FUNCTIONS: the routines defined), as
++    WebAssembly keeps functions and data apart;
++  * tentative definitions (-fcommon) become weak definitions, which wasm
++    links the same way;
++  * every indirect call goes through Native_FnPtr(target, stub): a routine
++    the game copied to RAM is called through its RAM address, which
++    WebAssembly cannot call, so Native_FnPtr maps it back to the routine
++    (native_platform.c records the copy) or, for an address nothing was
++    copied to, returns a stub of the call's own type that does nothing;
++  * with --overlay NAME, the module is part of scene overlay NAME: every
++    name the overlay defines (RENAMES: the overlay's defined names) is made
++    its own (NAME__name, or NAME_Scene_Initialize and the rest for the six
++    entry points), its data goes in section novl_NAME (the loader restores
++    it from a copy each time the scene starts) and a list of its routines in
++    section novlfn_NAME (for Native_IsOverlayCode).
++
++usage: web_fixll.py IN.ll OUT.ll ABS ALIASES FUNCTIONS [--overlay NAME RENAMES]
++       web_fixll.py --defined OUT IN.ll...   (the names IN.ll define)
++       web_fixll.py --functions OUT IN.ll... (FUNCTIONS: each routine IN.ll
++                                              defines, with its type)
++"""
++import hashlib
++import os
++import re
++import sys
++
++ENTRY = ['Scene_Initialize', 'Scene_GetEntrances', 'Scene_GetExits',
++         'Scene_GetActorPlacements', 'Scene_GetTriggers', 'Scene_GetExitRegions']
++NAME = r'(?:[-A-Za-z$._][-A-Za-z$._0-9]*|"[^"]*")'
++TOKEN = re.compile(r'@(' + NAME + r')')
++GLOBAL_DEF = re.compile(r'^@(' + NAME + r') = (.*)$')
++FUNC_LINE = re.compile(r'^(define|declare)\b([^@]*)@(' + NAME + r')\(')
++CALL = re.compile(r'^(\s+(?:%[-\w.]+ = )?)((?:tail |musttail |notail )?call )(.*)$')
++LOCAL = ('internal ', 'private ')
++
++
++def unquote(name):
++    return name[1:-1] if name.startswith('"') else name
++
++
++def defined_names(lines):
++    """Global (not internal or private) names the module defines."""
++    names = set()
++    for line in lines:
++        m = FUNC_LINE.match(line)
++        if m and m.group(1) == 'define':
++            if not any(w in m.group(2) for w in LOCAL):
++                names.add(unquote(m.group(3)))
++            continue
++        m = GLOBAL_DEF.match(line)
++        if m:
++            rest = m.group(2)
++            if rest.startswith(LOCAL) or rest.startswith('external '):
++                continue
++            if ' external ' in ' ' + rest.split(' global ')[0] + ' ':
++                continue
++            names.add(unquote(m.group(1)))
++    return names
++
++
++# --- the indirect calls ---------------------------------------------------------
++
++ATTR_WORDS = {'noundef', 'zeroext', 'signext', 'inreg', 'noalias', 'nonnull',
++              'fastcc', 'ccc', 'coldcc', 'nofpclass', 'dereferenceable',
++              'dereferenceable_or_null', 'align', 'range', 'nnan', 'ninf',
++              'nsz', 'arcp', 'contract', 'afn', 'reassoc', 'fast', 'swiftcc',
++              'tailcc', 'cfguard_checkcc'}
++
++
++def skip_space(s, i):
++    while i < len(s) and s[i] == ' ':
++        i += 1
++    return i
++
++
++def balanced(s, i):
++    """s[i] opens a bracket: the index after its match."""
++    depth = 0
++    pairs = {'(': ')', '[': ']', '{': '}', '<': '>'}
++    closers = set(pairs.values())
++    quote = False
++    while i < len(s):
++        c = s[i]
++        if quote:
++            if c == '"':
++                quote = False
++        elif c == '"':
++            quote = True
++        elif c in pairs:
++            depth += 1
++        elif c in closers:
++            depth -= 1
++            if depth == 0:
++                return i + 1
++        i += 1
++    raise ValueError('unbalanced: ' + s)
++
++
++def parse_type(s, i):
++    i = skip_space(s, i)
++    if s[i] in '[{<':
++        end = balanced(s, i)
++    else:
++        m = re.compile(r'[%\w.$"]+').match(s, i)
++        if not m:
++            raise ValueError('no type at: ' + s[i:])
++        end = m.end()
++    # a function type: TYPE (PARAMS)
++    j = skip_space(s, end)
++    return s[i:end], j
++
++
++def word_at(s, i):
++    m = re.compile(r'[A-Za-z_]+').match(s, i)
++    return m.group(0) if m else ''
++
++
++def split_args(body):
++    out, depth, start, quote = [], 0, 0, False
++    for k, c in enumerate(body):
++        if quote:
++            if c == '"':
++                quote = False
++            continue
++        if c == '"':
++            quote = True
++        elif c in '([{<':
++            depth += 1
++        elif c in ')]}>':
++            depth -= 1
++        elif c == ',' and depth == 0:
++            out.append(body[start:k])
++            start = k + 1
++    if body[start:].strip():
++        out.append(body[start:])
++    return out
++
++
++class Calls:
++    def __init__(self):
++        self.stubs = {}
++        self.count = 0
++
++    def rewrite(self, line):
++        """An indirect call: the line that maps its target, and the call."""
++        m = CALL.match(line)
++        if not m:
++            return None
++        head, call, rest = m.groups()
++        i = 0
++        while True:
++            i = skip_space(rest, i)
++            w = word_at(rest, i)
++            if w in ATTR_WORDS and w:
++                i += len(w)
++                i = skip_space(rest, i)
++                if i < len(rest) and rest[i] == '(':
++                    i = balanced(rest, i)
++                elif w == 'align':
++                    i = re.compile(r'\d+').match(rest, i).end()
++                continue
++            break
++        attrs = rest[:i]
++        rettype, i = parse_type(rest, i)
++        fntype = None
++        if rest[i] == '(':
++            end = balanced(rest, i)
++            fntype = rest[i:end]
++            i = skip_space(rest, end)
++        if rest[i] == '@':
++            return None  # a direct call
++        if rest[i] == '%':
++            callee_end = re.compile(r'%[-\w.$"]+').match(rest, i).end()
++        else:
++            w = word_at(rest, i)
++            if w not in ('inttoptr', 'getelementptr', 'bitcast'):
++                if w == 'asm':
++                    return None
++                raise ValueError('callee: ' + rest[i:])
++            j = skip_space(rest, i + len(w))
++            callee_end = balanced(rest, j)
++        callee = rest[i:callee_end]
++        k = skip_space(rest, callee_end)
++        if rest[k] != '(':
++            raise ValueError('call arguments: ' + rest)
++        args_end = balanced(rest, k)
++        if fntype:
++            params = fntype[1:-1]
++        else:
++            types = []
++            for arg in split_args(rest[k + 1:args_end - 1]):
++                t, _ = parse_type(arg, 0)
++                types.append(t)
++            params = ', '.join(types)
++        stub = self.stub(rettype, params)
++        self.count += 1
++        temp = f'%__fp.{self.count}'
++        indent = re.match(r'\s*', head).group(0)
++        before = f'{indent}{temp} = call ptr @Native_FnPtr(ptr {callee}, ptr {stub})'
++        after = head + call + attrs + rettype + ' ' + \
++            (fntype + ' ' if fntype else '') + temp + rest[callee_end:]
++        return before, after
++
++    def stub(self, rettype, params):
++        key = rettype + '(' + params + ')'
++        if key not in self.stubs:
++            name = '@__native_noop.' + hashlib.md5(key.encode()).hexdigest()[:12]
++            if rettype == 'void':
++                body = 'ret void'
++            elif rettype == 'ptr':
++                body = 'ret ptr null'
++            else:
++                body = f'ret {rettype} zeroinitializer'
++            plist = ', '.join(p.strip() for p in params.split(',') if p.strip())
++            self.stubs[key] = (name, f'define linkonce_odr hidden {rettype} {name}({plist}) {{\n  {body}\n}}')
++        return self.stubs[key][0]
++
++
++# --- direct calls whose declaration is not the definition's ---------------------
++#
++# Old C calls routines with no prototype in scope, or a stale one (the cartridge
++# does not mind: ARM passes arguments in registers). WebAssembly checks every
++# call's type, and wasm-ld turns a call of the wrong type into a trap. So a
++# direct call to a routine the build defines once (FUNCTIONS has its type) is
++# rewritten to the definition's type: arguments converted, missing ones zero,
++# extra ones dropped, and a result the routine does not give made up.
++
++def signature(line):
++    """(name, return type, [parameter types], varargs) of a define line."""
++    m = FUNC_LINE.match(line)
++    name = unquote(m.group(3))
++    head = line[:m.start(3) - 1].split()
++    ret = head[-1]
++    k = m.end() - 1
++    params = line[k + 1:balanced(line, k) - 1]
++    types, varargs = [], False
++    for arg in split_args(params):
++        arg = arg.strip()
++        if arg == '...':
++            varargs = True
++            continue
++        t, _ = parse_type(arg, 0)
++        types.append(t)
++    return name, ret, types, varargs
++
++
++def write_functions(out, files):
++    sigs = {}
++    for path in files:
++        with open(path, encoding='utf-8', errors='replace') as f:
++            for line in f:
++                if not line.startswith('define'):
++                    continue
++                head = line[:line.find('@')]
++                if ' internal ' in head or ' private ' in head:
++                    continue
++                name, ret, types, varargs = signature(line)
++                row = f'{name}\t{ret}\t{",".join(types)}\t{int(varargs)}'
++                sigs.setdefault(name, set()).add(row)
++    with open(out + '.tmp', 'w', newline='\n') as f:
++        for name in sorted(sigs):
++            rows = sorted(sigs[name])
++            # Defined with more than one type (each overlay's entry points):
++            # the name alone, and its calls are left as they are.
++            f.write((rows[0] if len(rows) == 1 else name) + '\n')
++    os.replace(out + '.tmp', out)
++
++
++def load_functions(path):
++    names, sigs = set(), {}
++    with open(path) as f:
++        for line in f:
++            parts = line.rstrip('\n').split('\t')
++            if not parts[0]:
++                continue
++            names.add(parts[0])
++            if len(parts) == 4:
++                sigs[parts[0]] = (parts[1], [t for t in parts[2].split(',') if t],
++                                  parts[3] == '1')
++    return names, sigs
++
++
++INT_BITS = re.compile(r'^i(\d+)$')
++ARG_ATTRS = re.compile(r'(?:(?:noundef|signext|zeroext|nonnull|inreg|noalias|'
++                       r'nocapture|readonly|writeonly|returned|immarg|'
++                       r'byval\([^)]*\)|sret\([^)]*\)|captures\([^)]*\)|range\([^)]*\)|'
++                       r'nofpclass\([^)]*\)|initializes\([^)]*\)|dead_on_unwind|writable|'
++                       r'dereferenceable\(\d+\)|dereferenceable_or_null\(\d+\)|'
++                       r'align \d+)\s+)*(.*)$')
++
++
++def convert(have, value, want, emit):
++    """value of type have as type want (instructions it needs go to emit)."""
++    if have == want:
++        return value
++    hb, wb = INT_BITS.match(have), INT_BITS.match(want)
++    if have == 'ptr' and wb:
++        return emit(f'ptrtoint ptr {value} to {want}')
++    if want == 'ptr' and hb:
++        return emit(f'inttoptr {have} {value} to ptr')
++    if hb and wb:
++        op = 'trunc' if int(hb.group(1)) > int(wb.group(1)) else 'zext'
++        return emit(f'{op} {have} {value} to {want}')
++    return emit(f'freeze {want} poison')
++
++
++def zero(t):
++    return 'null' if t == 'ptr' else ('0' if INT_BITS.match(t) else 'zeroinitializer')
++
++
++class DirectCalls:
++    def __init__(self, sigs, aliases):
++        self.sigs, self.aliases = sigs, aliases
++        self.count = 0
++
++    def rewrite(self, line):
++        """A direct call of the wrong type: the lines that replace it."""
++        m = CALL.match(line)
++        if not m:
++            return None
++        head, call, rest = m.groups()
++        i = 0
++        while True:
++            i = skip_space(rest, i)
++            w = word_at(rest, i)
++            if w in ATTR_WORDS and w:
++                i = skip_space(rest, i + len(w))
++                if i < len(rest) and rest[i] == '(':
++                    i = balanced(rest, i)
++                elif w == 'align':
++                    i = re.compile(r'\d+').match(rest, i).end()
++                continue
++            break
++        rettype, i = parse_type(rest, i)
++        if i >= len(rest) or rest[i] != '@':
++            return None  # indirect, or a varargs call with its type spelled out
++        nm = re.compile(r'@(' + NAME + r')').match(rest, i)
++        name = unquote(nm.group(1))
++        sig = self.sigs.get(self.aliases.get(name, name))
++        k = nm.end()
++        if not sig or k >= len(rest) or rest[k] != '(':
++            return None
++        want_ret, want_params, varargs = sig
++        if varargs:
++            return None
++        args_end = balanced(rest, k)
++        args = []
++        for arg in split_args(rest[k + 1:args_end - 1]):
++            t, j = parse_type(arg, 0)
++            args.append((t, ARG_ATTRS.match(arg[j:].strip()).group(1)))
++        if rettype == want_ret and [t for t, _ in args] == want_params:
++            return None
++        indent = re.match(r'\s*', head).group(0)
++        out = []
++
++        def emit(expr):
++            self.count += 1
++            temp = f'%__dc.{self.count}'
++            out.append(f'{indent}{temp} = {expr}')
++            return temp
++        new_args = []
++        for n, want in enumerate(want_params):
++            if n < len(args):
++                new_args.append(f'{want} {convert(args[n][0], args[n][1], want, emit)}')
++            else:
++                new_args.append(f'{want} {zero(want)}')
++        result = re.match(r'\s*(%[-\w.$"]+) = ', head)
++        tail = rest[args_end:]
++        callee = f'@{nm.group(1)}({", ".join(new_args)}){tail}'
++        if rettype == want_ret:
++            out.append(f'{head}{call}{want_ret} {callee}')
++        elif rettype == 'void' or not result:
++            if want_ret == 'void':
++                out.append(f'{indent}{call}void {callee}')
++            else:
++                # named, or it would take the next unnamed number
++                emit(f'{call}{want_ret} {callee}')
++                out.append(out.pop())
++        elif want_ret == 'void':
++            out.append(f'{indent}{call}void {callee}')
++            out.append(f'{indent}{result.group(1)} = freeze {rettype} poison')
++        else:
++            got = emit(f'{call}{want_ret} {callee}')
++            final = []
++            cast = convert(want_ret, got, rettype, lambda e: final.append(e) or 'X')
++            if final:
++                out.append(f'{indent}{result.group(1)} = {final[0]}')
++            else:
++                out.append(f'{indent}{result.group(1)} = freeze {rettype} {got}')
++        return out
++
++# --- the module -------------------------------------------------------------------
++
++def load_pairs(path):
++    out = {}
++    with open(path) as f:
++        for line in f:
++            parts = line.split()
++            if len(parts) == 2:
++                out[parts[0]] = parts[1]
++    return out
++
++
++def ir_name(name):
++    if re.fullmatch(r'[-A-Za-z$._][-A-Za-z$._0-9]*', name):
++        return '@' + name
++    return '@"' + name + '"'
++
++
++def fix(lines, absolute, aliases, functions, overlay, renames, sigs=None):
++    defined = defined_names(lines)
++    direct = DirectCalls(sigs or {}, aliases)
++    declared = set()
++    for line in lines:
++        m = FUNC_LINE.match(line)
++        if m:
++            declared.add(unquote(m.group(3)))
++            continue
++        m = GLOBAL_DEF.match(line)
++        if m:
++            declared.add(unquote(m.group(1)))
++
++    replace = {}
++    for name in declared - defined:
++        if name in absolute:
++            replace[name] = f'inttoptr (i32 {int(absolute[name], 0)} to ptr)'
++        elif name in aliases:
++            replace[name] = ir_name(aliases[name])
++    if overlay:
++        for name in renames:
++            if name in declared:
++                new = f'{overlay}_{name}' if name in ENTRY else f'{overlay}__{name}'
++                replace[name] = ir_name(new)
++
++    out = []
++    calls = Calls()
++    taken = set(declared)  # names declared or defined after the rewrite
++    for name, value in replace.items():
++        taken.discard(name)
++    functions_here = []
++    used = None
++    for line in lines:
++        m = FUNC_LINE.match(line)
++        gm = None if m else GLOBAL_DEF.match(line)
++        name = unquote(m.group(3)) if m else (unquote(gm.group(1)) if gm else None)
++        if name in replace and name not in defined:
++            value = replace[name]
++            if not value.startswith('@'):
++                continue  # an absolute: no declaration
++            target = unquote(value[1:])
++            if target in taken:
++                continue  # declared already under its own name
++            taken.add(target)
++        if gm and name in functions and name not in defined and                 gm.group(2).startswith('external ') and name not in replace:
++            out.append(f'declare void {ir_name(name)}()')
++            continue
++        if gm and name == 'llvm.used':
++            used = TOKEN.sub(lambda t: replace.get(unquote(t.group(1)), t.group(0)), line)
++            continue
++        if m and m.group(1) == 'define':
++            functions_here.append(name)
++        if gm and overlay and not name.startswith('llvm.'):
++            rest = gm.group(2)
++            if not rest.startswith('external ') and ' alias ' not in ' ' + rest[:40] \
++                    and ' section "' not in line:
++                at = line.rfind(', align ')
++                section = f', section "novl_{overlay}"'
++                line = line[:at] + section + line[at:] if at >= 0 else line + section
++        line = line.replace(' = common ', ' = weak ')
++        raw_line = line
++        if replace and '@' in line:
++            line = TOKEN.sub(lambda t: replace.get(unquote(t.group(1)), t.group(0)), line)
++        if m and m.group(1) == 'declare' and sigs:
++            real = sigs.get(aliases.get(name, name))
++            if real and not real[2] and name not in defined:
++                ret, params, _ = real
++                line = f'declare {ret} {ir_name(name)}({", ".join(params)})'
++                if replace and '@' in line:
++                    line = TOKEN.sub(lambda t: replace.get(unquote(t.group(1)), t.group(0)), line)
++                out.append(line)
++                continue
++        if ' call ' in line and line.startswith(' ') and sigs:
++            fixed = direct.rewrite(raw_line)
++            if fixed:
++                if replace:
++                    fixed = [TOKEN.sub(lambda t: replace.get(unquote(t.group(1)), t.group(0)), x)
++                             for x in fixed]
++                out.extend(fixed[:-1])
++                line = fixed[-1]
++        if ' call ' in line and line.startswith(' '):
++            pair = calls.rewrite(line)
++            if pair:
++                out.append(pair[0])
++                line = pair[1]
++        out.append(line)
++
++    extra = []
++    if calls.count and 'Native_FnPtr' not in declared:
++        extra.append('declare ptr @Native_FnPtr(ptr, ptr)')
++    extra += [body for _, body in calls.stubs.values()]
++    used_items = []
++    if used:
++        inner = used[used.index('[', used.index('] [') + 1) + 1:used.rindex(']')]
++        used_items = [x.strip() for x in split_args(inner)]
++    if overlay and functions_here:
++        tag = hashlib.md5(('\n'.join(functions_here)).encode()).hexdigest()[:10]
++        fname = f'@__novlfn.{tag}'
++        ptrs = ', '.join('ptr ' + (replace.get(f, ir_name(f))) for f in functions_here)
++        extra.append(f'{fname} = internal constant [{len(functions_here)} x ptr] '
++                     f'[{ptrs}], section "novlfn_{overlay}", align 4')
++        used_items.append('ptr ' + fname)
++    if used_items:
++        extra.append(f'@llvm.used = appending global [{len(used_items)} x ptr] '
++                     f'[{", ".join(used_items)}], section "llvm.metadata"')
++    # Module-level additions go before the attribute groups and metadata.
++    at = len(out)
++    for k, line in enumerate(out):
++        if line.startswith(('attributes #', '!')):
++            at = k
++            break
++    return out[:at] + extra + out[at:]
++
++
++def main():
++    args = sys.argv[1:]
++    if args[0] == '--functions':
++        files = args[2:]
++        if len(files) == 1 and files[0].startswith('@'):
++            files = open(files[0][1:]).read().split()
++        write_functions(args[1], files)
++        return
++    if args[0] == '--defined':
++        names = set()
++        for path in args[2:]:
++            with open(path, encoding='utf-8', errors='replace') as f:
++                names |= defined_names(f.read().split('\n'))
++        with open(args[1], 'w', newline='\n') as f:
++            f.write('\n'.join(sorted(names)) + '\n')
++        return
++    inp, outp, abs_path, alias_path, functions_path = args[:5]
++    overlay, renames = None, set()
++    if len(args) > 5:
++        if args[5] != '--overlay':
++            raise SystemExit('usage: see the file')
++        overlay = args[6]
++        renames = set(open(args[7]).read().split())
++    functions, sigs = load_functions(functions_path)
++    with open(inp, encoding='utf-8', errors='replace') as f:
++        lines = f.read().split('\n')
++    try:
++        out = fix(lines, load_pairs(abs_path), load_pairs(alias_path), functions, overlay,
++                  renames, sigs)
++    except ValueError as e:
++        raise SystemExit(f'{inp}: {e}')
++    with open(outp + '.tmp', 'w', newline='\n') as f:
++        f.write('\n'.join(out))
++    os.replace(outp + '.tmp', outp)
++
++
++main()
+diff --git a/port/tools/web_gas2ll.py b/port/tools/web_gas2ll.py
+new file mode 100644
+index 0000000000..5a2e1b7cf5
+--- /dev/null
++++ b/port/tools/web_gas2ll.py
+@@ -0,0 +1,93 @@
++#!/usr/bin/env python3
++"""Turn the native build's small generated data files (far_tables.py's and
++native_symbols.py's tables: labels and .byte/.2byte/.4byte rows of numbers
++or names) into LLVM IR for the web build. `.set` lines are absolute names,
++which web_symbols.py collects instead.
++
++usage: web_gas2ll.py IN.s OUT.ll FUNCTIONS
++"""
++import os
++import re
++import sys
++
++WIDTH = {'.byte': 1, '.2byte': 2, '.hword': 2, '.short': 2, '.4byte': 4,
++         '.word': 4, '.long': 4, '.int': 4}
++
++
++def ir_name(name):
++    return '@' + name if re.fullmatch(r'[A-Za-z$._][\w$.]*', name) else f'@"{name}"'
++
++
++def main():
++    inp, outp, functions_path = sys.argv[1:4]
++    functions = set(open(functions_path).read().split())
++    fields, labels, offset, externals = [], [], 0, {}
++    pending = bytearray()
++    exported = set()
++
++    def flush():
++        if pending:
++            fields.append(f'[{len(pending)} x i8] c"' +
++                          ''.join('\\%02X' % b for b in pending) + '"')
++            pending.clear()
++
++    for raw in open(inp):
++        line = raw.split('#')[0].strip()
++        if not line:
++            continue
++        m = re.match(r'([A-Za-z_.$][\w.$]*):$', line)
++        if m:
++            labels.append((m.group(1), offset))
++            continue
++        m = re.match(r'(\.\w+)\s*(.*)$', line)
++        if not m:
++            raise SystemExit(f'{inp}: not data: {line}')
++        directive, rest = m.groups()
++        if directive == '.globl':
++            exported.add(rest.strip())
++            continue
++        if directive in ('.section', '.set', '.text', '.data'):
++            continue
++        if directive == '.p2align':
++            align = 1 << int(rest)
++            while offset % align:
++                pending.append(0)
++                offset += 1
++            continue
++        if directive not in WIDTH:
++            raise SystemExit(f'{inp}: directive {directive}')
++        width = WIDTH[directive]
++        for item in (x.strip() for x in rest.split(',')):
++            try:
++                value = int(item, 0)
++            except ValueError:
++                if width != 4:
++                    raise SystemExit(f'{inp}: {width}-byte name {item}')
++                flush()
++                if item in functions:
++                    externals[item] = f'declare void {ir_name(item)}()'
++                else:
++                    externals[item] = f'{ir_name(item)} = external global i8'
++                fields.append(f'ptr {ir_name(item)}')
++                offset += 4
++                continue
++            pending.extend((value & ((1 << (8 * width)) - 1)).to_bytes(width, 'little'))
++            offset += width
++    flush()
++    tag = '@__gas.' + re.sub(r'\W', '_', os.path.basename(inp))
++    types = ', '.join(f.split(' c"')[0] if f.startswith('[') else 'ptr' for f in fields)
++    lines = ['; Written by port/tools/web_gas2ll.py.',
++             'target triple = "wasm32-unknown-emscripten"', '']
++    defined = {name for name, _ in labels}
++    lines += [v for k, v in sorted(externals.items()) if k not in defined]
++    lines.append(f'{tag} = internal global <{{ {types} }}> <{{ {", ".join(fields)} }}>, align 4')
++    for name, at in labels:
++        linkage = '' if name in exported else 'internal '
++        target = f'getelementptr (i8, ptr {tag}, i32 {at})' if at else tag
++        lines.append(f'{ir_name(name)} = {linkage}alias i8, ptr {target}')
++    with open(outp + '.tmp', 'w', newline='\n') as f:
++        f.write('\n'.join(lines) + '\n')
++    os.replace(outp + '.tmp', outp)
++
++
++main()
+diff --git a/port/tools/web_overlay.sh b/port/tools/web_overlay.sh
+new file mode 100644
+index 0000000000..301691716e
+--- /dev/null
++++ b/port/tools/web_overlay.sh
+@@ -0,0 +1,22 @@
++#!/bin/sh
++# One scene overlay for the web build (port/web.mk): every name its modules
++# define is made its own, its data put in section novl_NAME, its routines
++# listed in section novlfn_NAME (port/tools/web_fixll.py --overlay), and the
++# modules compiled and joined into one relocatable object.
++#
++# usage: web_overlay.sh NAME OUT.o WORK_DIR "ABS ALIASES FUNCTIONS" IN.ll...
++# (EMCC and PYTHON from the environment)
++set -e
++name=$1 out=$2 dir=$3 tables=$4
++shift 4
++mkdir -p "$dir"
++$PYTHON port/tools/web_fixll.py --defined "$dir/defined.txt" "$@"
++objs=
++i=0
++for f in "$@"; do
++  i=$((i + 1))
++  $PYTHON port/tools/web_fixll.py "$f" "$dir/$i.ll" $tables --overlay "$name" "$dir/defined.txt"
++  $EMCC -O2 -c -o "$dir/$i.o" "$dir/$i.ll"
++  objs="$objs $dir/$i.o"
++done
++$EMCC -r -o "$out" $objs
+diff --git a/port/tools/web_symbols.py b/port/tools/web_symbols.py
+new file mode 100644
+index 0000000000..d166bf4629
+--- /dev/null
++++ b/port/tools/web_symbols.py
+@@ -0,0 +1,64 @@
++#!/usr/bin/env python3
++"""The symbol tables the web build's IR passes read.
++
++WebAssembly objects have no absolute symbols and the web build has no
++linker scripts, so what the native build leaves to the linker is resolved
++in the IR instead (web_fixll.py, web_elf2ll.py; the table of routines is
++web_fixll.py --functions):
++
++  abs OUT GBA.elf NM GEN.s...   absolute names and their addresses: the GBA
++                                build's absolute symbols (resource, scene and
++                                overlay numbers, code sizes) and the `.set`
++                                lines of generated assembly (ram_symbols.py's
++                                RAM globals, native_symbols.py's IwramIrqMain)
++  aliases OUT FAR_ALIASES.ld    NAME TARGET lines from far_aliases.py's
++                                PROVIDE(NAME = TARGET) script
++"""
++import re
++import subprocess
++import sys
++
++
++def write(path, lines):
++    with open(path + '.tmp', 'w', newline='\n') as f:
++        f.write('\n'.join(lines) + '\n')
++    import os
++    os.replace(path + '.tmp', path)
++
++
++def absolute(out, elf, nm, gens):
++    table = {}
++    for row in subprocess.check_output([nm, elf], text=True).splitlines():
++        parts = row.split()
++        if len(parts) == 3 and parts[1] == 'A':
++            table[parts[2]] = int(parts[0], 16)
++    for path in gens:
++        for line in open(path):
++            m = re.match(r'\s*\.set\s+(\w+)\s*,\s*(\S+)', line)
++            if m:
++                table[m.group(1)] = int(m.group(2), 0)
++    write(out, [f'{k} 0x{v:08x}' for k, v in sorted(table.items())])
++
++
++def aliases(out, script):
++    lines = []
++    for line in open(script):
++        m = re.match(r'\s*PROVIDE\((\w+)\s*=\s*(\w+)\);', line)
++        if m:
++            lines.append(f'{m.group(1)} {m.group(2)}')
++    write(out, lines)
++
++
++
++def main():
++    kind, out = sys.argv[1], sys.argv[2]
++    args = sys.argv[3:]
++    if kind == 'abs':
++        absolute(out, args[0], args[1], args[2:])
++    elif kind == 'aliases':
++        aliases(out, args[0])
++    else:
++        raise SystemExit(f'unknown table {kind}')
++
++
++main()
+diff --git a/port/web.mk b/port/web.mk
+new file mode 100644
+index 0000000000..988b91d58b
+--- /dev/null
++++ b/port/web.mk
+@@ -0,0 +1,167 @@
++# The web build of The Broken Seal (Arena): the same C as the native build,
++# compiled to WebAssembly with Emscripten, drawn with SDL3 into a WebGL
++# canvas. Included by port/Makefile when WEB=1:
++#
++#   make tbs-en                       # once: the GBA build (assets, text,
++#                                     # object lists, its data objects)
++#   make -f port/Makefile WEB=1       # out/web-tbs-en/site/: index.html,
++#                                     # index.js, index.wasm; serve it over HTTP
++#   make -f port/Makefile WEB=1 HEADLESS=1
++#                                     # out/web-tbs-en-headless/tbs-headless.js:
++#                                     # the same WebAssembly with the headless
++#                                     # platform, run by Node (smoke scripts)
++#
++# Needs Emscripten (emcc on PATH, or EMCC=...). See port/README.md, "Web".
++#
++# WebAssembly cannot do three things the native build leans on, so this build
++# goes through LLVM IR (port/tools/web_*.py):
++#   * absolute symbols (the RAM globals at their GBA addresses, resource
++#     numbers): the IR uses the addresses instead (web_fixll.py);
++#   * the GBA's ARM data assembly: the GBA build's own data objects are turned
++#     into IR (web_elf2ll.py), so nothing is assembled again;
++#   * ld -r, objcopy and linker scripts for the overlays and far calls: the
++#     overlays' names are made their own in the IR, and the far-call aliases
++#     replaced by their targets (web_fixll.py).
++# The GBA's memory map is kept: nothing of the program lies below 128 MB
++# (GLOBAL_BASE), so EWRAM, IWRAM, I/O, palette, VRAM and OAM are at their own
++# addresses in the WebAssembly memory.
++
++EMCC     ?= emcc
++SYMBOL_PREFIX :=
++export SYMBOL_PREFIX
++WEB_OUT  := $(BUILD)/site
++WEB_PAGE := $(WEB_OUT)/index.html
++.DEFAULT_GOAL := web
++
++# The IR is written unoptimized (-disable-llvm-passes) and optimized only once
++# web_fixll.py has rewritten it: optimizing first would turn a call through a
++# routine the C declares as an array into a trap before it is a function.
++WEB_COMMON  := -O2 -Xclang -disable-llvm-passes -fno-strict-aliasing -fwrapv -DNATIVE=1 -DNATIVE_WEB=1 -D$(DEFINE)=1 \
++               -Iport/include
++WEB_GAME_CFLAGS := $(WEB_COMMON) -std=gnu89 -ffreestanding -nostdinc -fcommon \
++                   -DMODERN=1 -DUBFIX=1 -Igames/$(GAME)/include -I$(GBA) -w \
++                   -include native/web_fixups.h
++WEB_PORT_CFLAGS := $(WEB_COMMON) -std=gnu99 -Wall -Wno-unused-function $(if $(filter 1,$(HEADLESS)),,--use-port=sdl3)
++# TABLE_BASE: routines are numbered from 0x10000, above every message number
++# the game's scene tables hold beside them (TRIGGER_RESULT_MESSAGE_END).
++WEB_LDFLAGS := -O2 --profiling-funcs --use-port=sdl3 -sGLOBAL_BASE=134217728 -sTABLE_BASE=65536 \
++               -sINITIAL_MEMORY=201326592 -sALLOW_MEMORY_GROWTH=1 -sSTACK_SIZE=1048576 \
++               -sASYNCIFY=1 -sASYNCIFY_STACK_SIZE=262144 -lidbfs.js \
++               -sEMULATE_FUNCTION_POINTER_CASTS=1 \
++               -sEXPORTED_RUNTIME_METHODS=FS,IDBFS,addRunDependency,removeRunDependency \
++               -sENVIRONMENT=web -sEXIT_RUNTIME=0 --shell-file port/web/shell.html
++# The headless build for Node: the host's files directly (scripts, shots,
++# the save), and no Asyncify (it never waits).
++WEB_HEADLESS_LDFLAGS := -O2 --profiling-funcs -sGLOBAL_BASE=134217728 -sTABLE_BASE=65536 \
++               -sINITIAL_MEMORY=201326592 -sALLOW_MEMORY_GROWTH=1 -sSTACK_SIZE=1048576 \
++               -sEMULATE_FUNCTION_POINTER_CASTS=1 -sENVIRONMENT=node -sNODERAWFS=1 \
++               -sEXIT_RUNTIME=1
++
++is_c = $(if $(wildcard $(1).c),$(1))
++is_s = $(if $(wildcard $(1).c),,$(1))
++MAIN_C      := $(foreach s,$(MAIN_STEMS),$(call is_c,$(s)))
++MAIN_S      := $(foreach s,$(MAIN_STEMS),$(call is_s,$(s)))
++WEB_PORT    := $(PORT_SRCS:port/src/%.c=port/%)
++ALL_OVERLAY_C := $(sort $(foreach o,$(OVERLAYS),$(foreach s,$(call overlay_stems,$(o)),$(call is_c,$(s)))))
++
++raw  = $(BUILD)/raw/$(1).ll
++RAW_ALL := $(foreach s,$(MAIN_C) $(ALL_OVERLAY_C) $(WEB_PORT) gen/overlay_table,$(call raw,$(s)))
++
++ABS       := $(BUILD)/gen/abs.txt
++ALIASES   := $(BUILD)/gen/aliases.txt
++FUNCTIONS := $(BUILD)/gen/functions.txt
++TABLES    := $(ABS) $(ALIASES) $(FUNCTIONS)
++
++MAIN_OBJS_WEB := $(foreach s,$(MAIN_C) $(WEB_PORT) gen/overlay_table,$(BUILD)/obj/$(s).o) \
++                 $(foreach s,$(MAIN_S),$(BUILD)/data/$(s).o) \
++                 $(BUILD)/data/gen/far_tables.o $(BUILD)/data/gen/native_symbols.o
++OVERLAY_OBJS_WEB := $(foreach o,$(OVERLAYS),$(BUILD)/overlays/$(o).o)
++
++.PHONY: web
++ifeq ($(HEADLESS),1)
++web: $(BUILD)/tbs-headless.js
++else
++web: $(WEB_PAGE)
++endif
++
++$(BUILD)/tbs-headless.js: $(MAIN_OBJS_WEB) $(OVERLAY_OBJS_WEB)
++	$(EMCC) $(WEB_HEADLESS_LDFLAGS) -o $@ $(MAIN_OBJS_WEB) $(OVERLAY_OBJS_WEB)
++
++$(WEB_PAGE): $(MAIN_OBJS_WEB) $(OVERLAY_OBJS_WEB) port/web/shell.html
++	@mkdir -p $(@D)
++	$(EMCC) $(WEB_LDFLAGS) -o $@ $(MAIN_OBJS_WEB) $(OVERLAY_OBJS_WEB)
++
++# --- C to IR ---------------------------------------------------------------------
++
++UI_SPACE_RAW := $(foreach s,window/window window/screens menu/menu shop/shop,$(call raw,games/$(GAME)/src/$(s)))
++$(UI_SPACE_RAW): WEB_GAME_CFLAGS += -DNATIVE_UI_SPACE=1
++
++$(BUILD)/raw/port/%.ll: port/src/%.c port/web.mk
++	@mkdir -p $(@D)
++	$(EMCC) $(WEB_PORT_CFLAGS) -MMD -MP -S -emit-llvm -o $@ $<
++$(BUILD)/raw/gen/overlay_table.ll: $(BUILD)/gen/overlay_table.c
++	@mkdir -p $(@D)
++	$(EMCC) $(WEB_PORT_CFLAGS) -S -emit-llvm -o $@ $<
++$(BUILD)/raw/%.ll: %.c port/web.mk
++	@mkdir -p $(@D)
++	$(EMCC) $(WEB_GAME_CFLAGS) -MMD -MP -S -emit-llvm -o $@ $<
++# The game's text is assembled from what the GBA build generates from en.po:
++# its data object is the GBA build's.
++
++# --- tables --------------------------------------------------------------------
++
++$(BUILD)/gen/ram_symbols.s: port/tools/ram_symbols.py games/tbs/src/system/ewram.s games/tbs/src/system/iwram.s games/tbs/src/system/iwram_high.s
++	@mkdir -p $(@D)
++	$(PYTHON) $< $@ $(DEFINE) games/tbs/src/system/ewram.s=0x02000000 \
++	  games/tbs/src/system/iwram.s=0x03001400 games/tbs/src/system/iwram_high.s=0x030073a4
++$(BUILD)/gen/native_symbols.s: port/tools/native_symbols.py $(GBA)/$(EDITION).elf games/tbs/src/system/trig.s
++	@mkdir -p $(@D)
++	$(PYTHON) $< $@ $(GBA)/$(EDITION).elf $(GBA_NM) games/tbs/src/system/trig.s:Trig_SineTable
++$(BUILD)/gen/far_aliases.ld: port/tools/far_aliases.py $(wildcard games/tbs/src/gamepak/far_call/*.s) games/tbs/src/system/overlay/imports.inc
++	@mkdir -p $(@D)
++	$(PYTHON) $< $@ games/tbs/src/gamepak/far_call games/tbs/src/system/overlay/imports.inc
++$(BUILD)/gen/far_tables.s: port/tools/far_tables.py $(wildcard games/tbs/src/gamepak/far_call/*.s)
++	@mkdir -p $(@D)
++	$(PYTHON) $< $@ $(DEFINE) $(wildcard games/tbs/src/gamepak/far_call/*.s)
++$(BUILD)/gen/overlay_table.c: port/tools/overlay_table.py $(GBA)/objects.mk
++	@mkdir -p $(@D)
++	$(PYTHON) $< $@ --web $(OVERLAYS)
++
++$(ABS): port/tools/web_symbols.py $(BUILD)/gen/ram_symbols.s $(BUILD)/gen/native_symbols.s $(GBA)/$(EDITION).elf
++	$(PYTHON) $< abs $@ $(GBA)/$(EDITION).elf $(GBA_NM) $(BUILD)/gen/ram_symbols.s $(BUILD)/gen/native_symbols.s
++$(ALIASES): port/tools/web_symbols.py $(BUILD)/gen/far_aliases.ld
++	$(PYTHON) $< aliases $@ $(BUILD)/gen/far_aliases.ld
++$(FUNCTIONS): port/tools/web_fixll.py $(RAW_ALL)
++	$(file >$@.list,$(RAW_ALL))
++	$(PYTHON) $< --functions $@ @$@.list
++
++# --- IR to objects -----------------------------------------------------------------
++
++$(BUILD)/obj/%.o: $(BUILD)/raw/%.ll port/tools/web_fixll.py $(TABLES)
++	@mkdir -p $(dir $(BUILD)/fix/$*)
++	$(PYTHON) port/tools/web_fixll.py $< $(BUILD)/fix/$*.ll $(TABLES)
++	@mkdir -p $(@D)
++	$(EMCC) -O2 -c -o $@ $(BUILD)/fix/$*.ll
++
++# The GBA build's data objects, as IR.
++$(BUILD)/data/%.ll: $(GBA)/obj/%.o port/tools/web_elf2ll.py $(FUNCTIONS) $(ABS)
++	@mkdir -p $(@D)
++	$(PYTHON) port/tools/web_elf2ll.py $< $@ $(FUNCTIONS) $(ABS)
++$(BUILD)/data/gen/%.ll: $(BUILD)/gen/%.s port/tools/web_gas2ll.py $(FUNCTIONS)
++	@mkdir -p $(@D)
++	$(PYTHON) port/tools/web_gas2ll.py $< $@ $(FUNCTIONS)
++$(BUILD)/data/%.o: $(BUILD)/data/%.ll port/tools/web_fixll.py $(TABLES)
++	$(PYTHON) port/tools/web_fixll.py $< $(@:.o=.fix.ll) $(TABLES)
++	$(EMCC) -O2 -c -o $@ $(@:.o=.fix.ll)
++
++# Each overlay: its C and data made its own, then joined (wasm-ld -r).
++ovl_c  = $(foreach s,$(call overlay_stems,$(1)),$(call is_c,$(s)))
++ovl_s  = $(foreach s,$(call overlay_stems,$(1)),$(call is_s,$(s)))
++ovl_in = $(foreach s,$(call ovl_c,$(1)),$(call raw,$(s))) $(foreach s,$(call ovl_s,$(1)),$(BUILD)/data/$(s).ll)
++.SECONDEXPANSION:
++$(BUILD)/overlays/%.o: $$(call ovl_in,$$*) port/tools/web_fixll.py port/tools/web_overlay.sh $(TABLES)
++	@mkdir -p $(@D)
++	EMCC="$(EMCC)" PYTHON="$(PYTHON)" \
++	  sh port/tools/web_overlay.sh $* $@ $(BUILD)/ovl/$* "$(TABLES)" $(call ovl_in,$*)
++
++-include $(shell find $(BUILD)/raw -name '*.d' 2>/dev/null)
+diff --git a/port/web/shell.html b/port/web/shell.html
+new file mode 100644
+index 0000000000..f40ed297fe
+--- /dev/null
++++ b/port/web/shell.html
+@@ -0,0 +1,91 @@
++<!doctype html>
++<html lang="en">
++<head>
++<meta charset="utf-8">
++<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
++<meta name="mobile-web-app-capable" content="yes">
++<meta name="apple-mobile-web-app-capable" content="yes">
++<title>Broken Seal Arena</title>
++<style>
++  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
++  body { display: flex; align-items: center; justify-content: center; }
++  #canvas { display: block; touch-action: none; outline: none;
++            image-rendering: pixelated; image-rendering: crisp-edges; }
++  #status { position: fixed; inset: 0; display: flex; align-items: center;
++            justify-content: center; color: #c8c8c8;
++            font: 16px/1.4 system-ui, sans-serif; text-align: center;
++            padding: 24px; pointer-events: none; }
++</style>
++</head>
++<body>
++<canvas id="canvas" tabindex="0" oncontextmenu="event.preventDefault()"></canvas>
++<div id="status">Loading…</div>
++<script>
++  // Options from the address: ?width=240|256|288|3:2|16:10|16:9 and
++  // ?ui=touch|classic (see docs/CONTROLS.md). Without a width, the window's
++  // shape picks one.
++  var query = new URLSearchParams(location.search);
++  var args = [];
++  var width = query.get('width');
++  if (!width) {
++    var aspect = innerWidth / innerHeight;
++    width = aspect >= 1.7 ? '16:9' : aspect >= 1.57 ? '16:10' : '240';
++  }
++  args.push('--width', width);
++  if (query.get('ui')) args.push('--ui', query.get('ui'));
++  if (query.get('scale')) args.push('--scale', query.get('scale'));
++
++  var canvas = document.getElementById('canvas');
++  var statusBox = document.getElementById("status");
++
++  // The canvas keeps the game's shape (its width by 160 lines), as large as
++  // the window allows. SDL sizes the canvas's pixels from its size on the
++  // page, and draws the picture in whole steps inside.
++  var gameWidth = { '16:9': 288, '16:10': 256, '3:2': 240 }[width] || parseInt(width, 10) || 240;
++  function fit() {
++    var scale = Math.min(innerWidth / gameWidth, innerHeight / 160);
++    var w = Math.floor(gameWidth * scale) + 'px';
++    var h = Math.floor(160 * scale) + 'px';
++    if (canvas.style.width !== w || canvas.style.height !== h) {
++      canvas.style.setProperty('width', w, 'important');
++      canvas.style.setProperty('height', h, 'important');
++    }
++  }
++  fit();
++  addEventListener('resize', fit);
++  new MutationObserver(fit).observe(canvas, { attributes: true, attributeFilter: ['style'] });
++
++  var Module = {
++    canvas: canvas,
++    arguments: args,
++    preRun: [function () {
++      // Saves live in the browser (IndexedDB), read before the game starts.
++      var fs = Module.FS;
++      fs.mkdir('/save');
++      fs.mount(Module.IDBFS || IDBFS, {}, "/save");
++      Module.addRunDependency('save');
++      fs.syncfs(true, function (error) {
++        if (error) console.error('save not loaded', error);
++        Module.removeRunDependency('save');
++      });
++    }],
++    onRuntimeInitialized: function () {
++      statusBox.style.display = 'none';
++      canvas.focus();
++      fit();
++    },
++    setStatus: function (text) {
++      if (text) statusBox.textContent = text;
++    },
++    print: function (text) { console.log(text); },
++    printErr: function (text) { console.warn(text); },
++  };
++  window.onerror = function (message) {
++    statusBox.style.display = 'flex';
++    statusBox.textContent = 'The game stopped: ' + message;
++  };
++  canvas.addEventListener('pointerdown', function () { canvas.focus(); });
++</script>
++{{{ SCRIPT }}}
++</body>
++</html>
+-- 
+2.56.1
+

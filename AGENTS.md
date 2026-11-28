@@ -33,6 +33,7 @@ format-patch` files. Nothing destructive happens to upstream or to a ROM.
 | `build.ps1` | build in MSYS2 and copy the ROM to `build\tbs-en.gba` (`-Native`: the desktop build) |
 | `rom/` | the owner's cartridge dump (git-ignored, never committed or published) |
 | `build/` | build output and smoke screenshots (git-ignored) |
+| `deploy/cloudflare/` | the web build as a password-protected Cloudflare Worker (never public: it holds the game's assets) |
 | `.claude/agents/` | subagent definitions for recurring jobs |
 
 The working copy (the "work directory") is `work/alchemy` in this repo (git-ignored),

@@ -8,9 +8,11 @@ reloaded/
 # Build kit: the upstream working copy, its choice, and release output
 work/
 .alchemy-dir
+.emsdk-dir
 dist/
 __pycache__/
 *.pyc
 
 # The desktop build's save, written where it is run from (never committed)
 *.sav
+.wrangler/

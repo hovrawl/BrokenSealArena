@@ -240,3 +240,22 @@
   but other BG maps stay 32 wide: code that writes another layer's map (the
   battle command row's BG1 icons) must index it with `BG_SCREEN_WIDTH`, or
   the tiles land off the map (patch 61).
+
+## Web build (patch 75)
+
+- WebAssembly keeps functions and data apart and numbers routines in a table:
+  a routine is never an address. Anything that tells a routine from a number
+  by its value needs the routine numbers above it (`TABLE_BASE` 0x10000, above
+  `TRIGGER_RESULT_MESSAGE_END`) or a web case (`FIND_IS_FUNCTION`). With
+  numbers from 1, the lobby greeter's event was read as message 6743.
+- Write the IR unoptimized (`-Xclang -disable-llvm-passes`) and optimize after
+  `web_fixll.py`: LLVM turns a call through `extern u8 Routine[]` into a trap.
+- Code copied to RAM may later be copied again by the CPU, or land in a local
+  buffer (the web build's stack is above 128 MB): the marker in memory follows
+  both, a table keyed by address did not.
+- The browser pane (or any hidden page) gets about one display refresh a
+  second: `Web_WaitFrame` has a timer backstop so the game still runs there.
+- `window.status` is a string: a page-level `var status` shadows nothing and
+  breaks quietly.
+- Changing `web.mk`'s flags rebuilds the raw IR (it is a prerequisite);
+  changing a tool rebuilds what it writes.
