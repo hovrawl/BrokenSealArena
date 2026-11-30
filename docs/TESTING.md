@@ -83,6 +83,19 @@ and battle ones.
 `fight.txt` fights the Gauntlet's first team to the win (checked natively; on the GBA the frame
 counts should match, not yet checked there).
 
+## The web build runs them too
+
+The web build (patch 0075) has the same headless front end, compiled to WebAssembly and run by
+Node (`make -f port/Makefile WEB=1 HEADLESS=1` in the work tree). Its shots should be the
+desktop headless build's byte for byte, so the check is a comparison:
+
+```sh
+bash scripts/smoke/web-compare.sh battle fight lose pause save touch_battle_240
+```
+
+It prints, for each script, how many shots are the same and which differ (both runs' shots and
+logs are in `build/web-compare/NAME/`). Scripts with `reset` do not run on the web build.
+
 ## Scripts here
 
 Prefixes (use them with `include`):

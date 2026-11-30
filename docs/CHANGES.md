@@ -1505,6 +1505,48 @@ page numbers on the window's top border).
   Herb, the up arrow the first page). Other touch scripts: the same shots,
   apart from the arrows where a paged list is open.
 
+## 75. Web: the game in a browser
+
+Nathan: a web build, run locally, then a private remote one on Cloudflare.
+
+- `port/web.mk` (`make -f port/Makefile WEB=1`, or `build.ps1 -Web`): the
+  native port compiled to WebAssembly with Emscripten, SDL3's Emscripten port
+  drawing into a WebGL canvas, saves in the browser's IndexedDB. `HEADLESS=1`
+  builds the same code with the headless platform for Node, to run the smoke
+  scripts. `port/README.md`, "Web", explains each way round what WebAssembly
+  lacks; in short:
+  - the C goes through LLVM IR (`tools/web_fixll.py`): absolute symbols
+    become addresses, far-call aliases their targets, overlays' names their
+    own (sections `novl_NAME`, `novlfn_NAME`), direct calls of a stale type
+    the definition's, and every indirect call goes through `Native_FnPtr`;
+  - the GBA build's data objects become IR (`tools/web_elf2ll.py`), so no
+    ARM assembly is assembled again;
+  - routines are function-table numbers from 0x10000 (`TABLE_BASE`), above
+    message numbers; `FIND_IS_FUNCTION` (field_sequence.h) also takes that
+    range as a routine;
+  - code copied to RAM leaves a marker that `Native_FnPtr` maps back;
+  - Asyncify suspends the frame loop at each display refresh.
+- Upstream code touched: the eleven GCC nested functions (battle action,
+  enemy AI, playback, link turn exchange, Starfield Fall, the Djinn preview,
+  the party commands, the battle window tiles) are file-level `static`
+  functions, with a macro at the old place passing what they read from the
+  enclosing function, so the call sites read as before; one FAKEMATCH empty
+  `asm` naming ARM registers is `hold = value` under `NATIVE_WEB`.
+- Arena repo: `scripts/build-web.sh`, `scripts/serve-web.sh` (Python's
+  http.server; `--lan`), `build.ps1 -Web` and `-Serve`, `.emsdk-dir`.
+- Tried and dropped: optimizing the IR before rewriting it (a call through a
+  routine declared as an array became a trap); the table of RAM copies by
+  address (a copy made by the CPU, or into a stack buffer, was missed); table
+  numbers from 1 (a trigger's event read as a message number: the greeter
+  spoke a Xian line).
+- Verified: the headless web build against the desktop headless build, the
+  same smoke scripts, shots compared byte for byte: all 76 scripts that run there give the same shots (battles won, lost and given up, items, Psynergy, Djinn, Pause, saving, the manager, shops, cups, trophies and the touch scripts at 240 and 288; `scripts/smoke/web-compare.sh`). The 12 others reset (or include a reset), which the headless web build cannot do. In Chrome: boots, the intro, the
+  lobby, messages, the field menu, taps and keys. Desktop and headless
+  desktop builds still build.
+- Not done: sound (none on the desktop either); a page that loads the
+  player's own ROM; scripts with `reset` (the headless web build cannot
+  restart itself).
+
 ## Planned
 
 - Save the Gauntlet rung; more tournaments.

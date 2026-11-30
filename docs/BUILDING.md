@@ -163,6 +163,32 @@ Keys: arrows, X (A), Z (B), Enter (Start), Backspace (Select), A and S (L and
 R); hold Tab to fast-forward; Escape quits. A gamepad works too. The save is
 `tbs-native.sav` in the folder you run it from.
 
+## Web
+
+Patch 0075 compiles the same C to WebAssembly (the work directory's
+`port/web.mk`; `port/README.md`, "Web", says how). It needs Emscripten, once:
+
+```sh
+git clone https://github.com/emscripten-core/emsdk
+cd emsdk && ./emsdk install latest && ./emsdk activate latest   # emsdk.bat on Windows
+```
+
+Name the emsdk folder in a file `.emsdk-dir` in this repository's root (git
+ignores it), or set `EMSDK`. Build the ROM first, then:
+
+- **Windows:** `.\build.ps1 -Web` writes `build\web\` (index.html, index.js,
+  index.wasm); `.\build.ps1 -Serve` serves it at http://localhost:8080/
+  (`-Lan` for a phone on the same network, `-Port N`).
+- **Linux, macOS:** `bash scripts/build-web.sh`, then `bash scripts/serve-web.sh`.
+
+The first build fetches Emscripten's SDL3 port. `?width=16:9` (or 240, 256,
+288, 3:2, 16:10) and `?ui=classic` after the address choose the layout; without
+a width the window's shape picks one. Saves stay in that browser.
+
+The site holds the game's graphics and text (built from the decompilation's
+assets, as the desktop build is), so it is not for a public address: keep it
+local, or behind a password (`deploy/cloudflare/README.md`).
+
 ## Troubleshooting
 
 - **Check the build log, not an exit code.** A failed `make` run from another

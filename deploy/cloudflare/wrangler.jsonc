@@ -1,0 +1,17 @@
+// The web build (build/web/, from build.ps1 -Web) as a Cloudflare Worker with
+// static assets, behind a password: the site holds the game's graphics and
+// text, so it must not be public. worker.js asks for the password (HTTP Basic
+// sign-in) before it serves any file. See README.md here.
+{
+  "name": "broken-seal-arena",
+  "main": "worker.js",
+  "compatibility_date": "2026-11-01",
+  "assets": {
+    "directory": "../../build/web",
+    "binding": "ASSETS",
+    // Every request reaches worker.js first, so no file is served unchecked.
+    "run_worker_first": true
+  },
+  "workers_dev": true,
+  "preview_urls": false
+}
